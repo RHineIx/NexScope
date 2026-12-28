@@ -1,0 +1,27 @@
+# Build output
+build/
+app/build/
+.gradle/
+.kotlin/
+local.properties
+*.apk
+*.aab
+
+# Signing material — never commit
+private/
+*.jks
+*.keystore
+
+# Generated native helper (rebuilt from helper/nexscope_helper.cpp)
+app/src/main/assets/nexscope-helper
+
+# Host test binaries
+tests/dummy
+tests/helper_host
+tests/wrapper
+
+# Misc
+.idea/
+*.iml
+.DS_Store
+__pycache__/

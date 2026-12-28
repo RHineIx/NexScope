@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <!-- NexMem mark: memory chip with a pulse line. Original artwork. -->
+  <rect width="108" height="108" fill="#0A1120"/>
+  <g stroke="#2E9BFF" stroke-width="5" stroke-linecap="round">
+    <!-- pins -->
+    <path d="M44 27v6M54 27v6M64 27v6"/>
+    <path d="M44 75v6M54 75v6M64 75v6"/>
+    <path d="M27 44h6M27 54h6M27 64h6"/>
+    <path d="M75 44h6M75 54h6M75 64h6"/>
+  </g>
+  <rect x="34" y="34" width="40" height="40" rx="10" fill="none"
+        stroke="#2E9BFF" stroke-width="6"/>
+  <path d="M44 54h6l2.5-7.5 4 15 2.5-7.5h6" fill="none" stroke="#EAF5FF"
+        stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

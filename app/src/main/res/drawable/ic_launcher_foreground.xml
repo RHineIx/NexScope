@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NexScope mark: memory chip with pulse line (original artwork, art/icon.svg) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:strokeColor="#2E9BFF" android:strokeWidth="5"
+        android:strokeLineCap="round" android:pathData="M44,27 v6 M54,27 v6 M64,27 v6 M44,75 v6 M54,75 v6 M64,75 v6 M27,44 h6 M27,54 h6 M27,64 h6 M75,44 h6 M75,54 h6 M75,64 h6"/>
+    <path android:strokeColor="#2E9BFF" android:strokeWidth="6"
+        android:pathData="M44,34 h20 a10,10 0 0 1 10,10 v20 a10,10 0 0 1 -10,10 h-20 a10,10 0 0 1 -10,-10 v-20 a10,10 0 0 1 10,-10 z"/>
+    <path android:strokeColor="#EAF5FF" android:strokeWidth="5"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M44,54 h6 l2.5,-7.5 l4,15 l2.5,-7.5 h6"/>
+</vector>
