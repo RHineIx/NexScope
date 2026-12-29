@@ -30,6 +30,8 @@ int main() {
     heap[11] = 777;
     int32_t** ptr = (int32_t**)malloc(8);
     *ptr = &heap[10];
+    int32_t*** ptr2 = (int32_t***)malloc(8);
+    *ptr2 = ptr;
     g_decoys = (int32_t*)malloc(kDecoys * 4);
     resetMoves();
     g_decoys64 = (int64_t*)malloc(kDecoys64 * 8);
@@ -43,8 +45,8 @@ int main() {
     memcpy(big + kChunk - 4, &v1, 4);       // ends exactly at chunk boundary
     memcpy(big + kChunk + 8, &v2, 4);       // just after chunk boundary
     memcpy(big + 2 * kChunk - 2, &v3, 4);   // unaligned, straddles boundary
-    printf("pid=%d coins=%p hp=%p heap10=%p ptr=%p vault=%p moves=%p decoys=%p big=%p moves64=%p decoys64=%p\n",
-           getpid(), (void*)&g_coins, (void*)&g_hp, (void*)&heap[10], (void*)ptr,
+    printf("pid=%d coins=%p hp=%p heap10=%p ptr=%p ptr2=%p vault=%p moves=%p decoys=%p big=%p moves64=%p decoys64=%p\n",
+           getpid(), (void*)&g_coins, (void*)&g_hp, (void*)&heap[10], (void*)ptr, (void*)ptr2,
            (void*)&g_vaultEnc, (void*)&g_moves, (void*)g_decoys, (void*)big,
            (void*)&g_moves64, (void*)g_decoys64);
     fflush(stdout);

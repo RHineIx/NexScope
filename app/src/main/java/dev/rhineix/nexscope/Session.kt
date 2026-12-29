@@ -8,7 +8,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-data class HitRow(val addr: String, val value: String, val region: String, val key: String)
+data class HitRow(
+    val addr: String, val value: String, val region: String, val key: String,
+    /** Stable "<path>+0x<file offset>" for file-backed hits, "" otherwise. */
+    val moduleRef: String = "",
+)
 
 /**
  * Address-like input for go-to-address: 0x-prefixed hex (≥6 digits), or a
@@ -25,10 +29,28 @@ fun parseAddressInput(raw: String): String? {
     if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
     return hex.lowercase().trimStart('0').ifEmpty { "0" }
 }
-/** label is appended last in the persisted format; old entries load with "". */
+/**
+ * Persisted pipe format appends fields over time; old entries load with
+ * defaults. module/moduleOffset ("<path>" + file offset hex) let an entry
+ * re-resolve its address after the game restarts (ASLR), instead of the
+ * raw address going stale. pkg keys the entry to the game package, not
+ * its display label.
+ */
 data class SavedEntry(
     val addr: String, val type: String, val value: String, val proc: String,
     val key: String = "0", val label: String = "",
+    val pkg: String = "", val module: String = "", val moduleOffset: String = "",
+    /** Pointer-chain offsets (hex, comma-separated) from module base. */
+    val chain: String = "",
+) {
+    /** True when this entry belongs to the currently attached process. */
+    fun matchesCurrent(): Boolean =
+        if (pkg.isNotEmpty()) pkg == Session.procPkg else proc == Session.procName
+}
+
+/** One reversible write, for the Undo button. */
+data class UndoEntry(
+    val addr: String, val type: String, val original: String, val key: String,
 )
 data class ProcInfo(
     val pid: Int, val uid: Int, val oom: Int, val cmd: String,
@@ -68,6 +90,10 @@ object Session {
     var testOriginal by mutableStateOf<String?>(null)
     val saved = mutableStateListOf<SavedEntry>()
     var overlayRunning by mutableStateOf(false)
+    /** Stack of reversible writes (most recent last), capped at 20. */
+    val undoStack = mutableStateListOf<UndoEntry>()
+    var scriptOutput by mutableStateOf("")
+    var scriptRunning by mutableStateOf(false)
 
     val types = listOf("i32", "f32", "i64", "f64", "i16", "i8")
     // "game" = anon + heap + writable data segments + ashmem (where game
@@ -87,15 +113,22 @@ object Session {
         prefs.savedRaw().split("\n").forEach { line ->
             val p = line.split("|")
             if (p.size >= 4) saved.add(
-                SavedEntry(p[0], p[1], p[2], p[3], p.getOrElse(4) { "0" }, p.getOrElse(5) { "" })
+                SavedEntry(
+                    p[0], p[1], p[2], p[3], p.getOrElse(4) { "0" },
+                    p.getOrElse(5) { "" }, p.getOrElse(6) { "" },
+                    p.getOrElse(7) { "" }, p.getOrElse(8) { "" },
+                    p.getOrElse(9) { "" },
+                )
             )
         }
     }
 
     fun storeSaved(prefs: Prefs) {
+        fun clean(s: String) = s.replace("|", " ").replace("\n", " ").trim()
         prefs.storeSavedRaw(saved.joinToString("\n") {
-            listOf(it.addr, it.type, it.value, it.proc, it.key,
-                it.label.replace("|", " ").replace("\n", " ").trim()).joinToString("|")
+            listOf(it.addr, it.type, it.value, it.proc, it.key, clean(it.label),
+                clean(it.pkg), clean(it.module), clean(it.moduleOffset),
+                clean(it.chain)).joinToString("|")
         })
     }
 }
@@ -105,7 +138,11 @@ class Actions(private val ctx: Context) {
     private val engine: Engine = Engine.get(ctx)
     private val prefs: Prefs = Prefs.get(ctx)
 
-    private fun run(cmd: String, working: String, onOk: (List<String>) -> Unit = {}) {
+    private fun run(
+        cmd: String, working: String,
+        onError: () -> Unit = {},
+        onOk: (List<String>) -> Unit = {},
+    ) {
         Session.busy = true
         Session.status = working
         engine.async(cmd) { r, e ->
@@ -116,8 +153,15 @@ class Actions(private val ctx: Context) {
             } else {
                 Session.connected = engine.connected
                 Session.status = Engine.errOf(r, e)
+                onError()
             }
         }
+    }
+
+    /** Stop a running scan/refine; partial results stay usable. */
+    fun cancel() {
+        engine.cancel()
+        Session.status = "Cancelling…"
     }
 
     fun connect() = run("ping", "Connecting to root helper…") { r ->
@@ -143,8 +187,17 @@ class Actions(private val ctx: Context) {
         }
     }
 
-    fun loadProcesses(cb: (List<ProcInfo>) -> Unit) {
-        run("list", "Loading processes…") { r ->
+    /**
+     * [quiet] is for the auto-reattach poll: no busy flag or status
+     * churn every few seconds while waiting for the game to return.
+     * [onError] always fires on failure so callers never wedge.
+     */
+    fun loadProcesses(
+        quiet: Boolean = false,
+        onError: () -> Unit = {},
+        cb: (List<ProcInfo>) -> Unit,
+    ) {
+        val parse: (List<String>) -> Unit = { r ->
             val pm = ctx.packageManager
             val out = ArrayList<ProcInfo>()
             for (i in 1 until r.size) {
@@ -176,8 +229,16 @@ class Actions(private val ctx: Context) {
                 out.add(ProcInfo(pid, uid, oom, cmd, pkg, suffix, label, isUser))
             }
             out.sortWith(compareBy({ !it.isUserApp }, { it.oom }, { it.label.lowercase() }, { it.suffix }))
-            Session.status = if (Session.pid >= 0) "Attached to ${Session.procName}" else "Root helper connected"
+            if (!quiet) Session.status =
+                if (Session.pid >= 0) "Attached to ${Session.procName}" else "Root helper connected"
             cb(out)
+        }
+        if (quiet) {
+            engine.async("list") { r, _ ->
+                if (Engine.isOk(r)) parse(r) else onError()
+            }
+        } else {
+            run("list", "Loading processes…", onError = onError) { r -> parse(r) }
         }
     }
 
@@ -196,6 +257,31 @@ class Actions(private val ctx: Context) {
         Session.testAddr = null
         Session.testOriginal = null
         Session.status = "Attached to ${Session.procName} (pid ${pi.pid})"
+        // Per-game session: restore this game's type/region.
+        prefs.gameSession(pi.pkg)?.let { (t, r) ->
+            if (t in Session.types) Session.type = t
+            if (r in Session.regions) Session.region = r
+            Session.scanType = Session.type
+        }
+        syncFrozen()
+        startReattachMonitor()
+    }
+
+    /**
+     * Re-read the helper's freeze list for the attached pid. Freezes live
+     * in the helper and survive re-attach; without this the UI lost track
+     * of them and could not unfreeze.
+     */
+    fun syncFrozen() {
+        engine.async("freezelist") { r, _ ->
+            if (!Engine.isOk(r)) return@async
+            Session.frozen.clear()
+            for (i in 1 until r.size) {
+                val p = r[i].split("\t")
+                if (p.size >= 2 && p[1].toIntOrNull() == Session.pid)
+                    Session.frozen.add(p[0])
+            }
+        }
     }
 
     private fun scanOptions(): String {
@@ -208,6 +294,7 @@ class Actions(private val ctx: Context) {
     /** mode: exact unknown group aob text range fuzzy xor xorauto; extra = second value/key/tol. */
     fun search(mode: String, value: String, extra: String = "") {
         if (Session.pid < 0) { Session.status = "Select a process first"; return }
+        prefs.storeGameSession(Session.procPkg, Session.type, Session.region)
         val v = value.trim()
         val cmd = when (mode) {
             "unknown" -> "scan ${Session.type} ${Session.region} unknown"
@@ -230,7 +317,9 @@ class Actions(private val ctx: Context) {
             Session.count = parseCount(r)
             Session.selected = null
             val truncated = r.firstOrNull()?.contains("truncated") == true
+            val cancelled = r.firstOrNull()?.contains("cancelled") == true
             Session.status = when {
+                cancelled -> "Search cancelled — ${Session.count} partial results"
                 Session.count == 0L -> "0 results — check the type (health/HP is usually f32) and region"
                 mode == "xorauto" -> "${Session.count} encrypted candidates — change the value in game, then Refine = new value"
                 mode == "exact" && Session.count > 20 ->
@@ -274,6 +363,8 @@ class Actions(private val ctx: Context) {
             Session.count = parseCount(r)
             val arrow = if (before > 0 && Session.count >= 0) "$before → ${Session.count}" else "${Session.count}"
             Session.status = when {
+                r.firstOrNull()?.contains("cancelled") == true ->
+                    "Refine cancelled — previous ${Session.count} candidates kept"
                 Session.count == 0L -> "0 results left — the value may be obscured or in another region; search again or try XOR auto"
                 Session.count <= 5 -> "$arrow results left — tap the highlighted one, write the new value, freeze it"
                 else -> "$arrow results left — change the value in game and refine again"
@@ -315,6 +406,15 @@ class Actions(private val ctx: Context) {
             Session.results.add(row)
             Session.selected = row
             Session.status = "Address mode — 0x$addr = $v ($type). Write, Freeze, Test +5, Save or Pointer scan below."
+            // Stable module+offset reference for saving, best effort.
+            engine.async("modref 0x$addr") { r, _ ->
+                if (!Engine.isOk(r)) return@async
+                val ref = r[0].removePrefix("OK ").trim().takeIf { it != "-" } ?: return@async
+                val idx = Session.results.indexOfFirst { it.addr == addr }
+                if (idx >= 0) Session.results[idx] = Session.results[idx].copy(moduleRef = ref)
+                if (Session.selected?.addr == addr)
+                    Session.selected = Session.selected?.copy(moduleRef = ref)
+            }
             // Resolve the region label from maps, best effort.
             engine.async("maps") { r, _ ->
                 if (!Engine.isOk(r)) return@async
@@ -354,7 +454,14 @@ class Actions(private val ctx: Context) {
             return
         }
         val match = Session.matchValue
-        val cmd = "results 0 $limit" + if (match != null) " match=$match" else ""
+        // Silent refresh reuses the helper's cached ordering (fast=1) and
+        // re-reads only the displayed window.
+        // Parentheses matter: without them the else branch swallows the
+        // fast=1 part, so silent refreshes with a match value (the common
+        // case) never used the helper's cached ordering.
+        val cmd = "results 0 $limit" +
+            (if (match != null) " match=$match" else "") +
+            (if (silent) " fast=1" else "")
         engine.async(cmd) { r, e ->
             if (!Engine.isOk(r)) {
                 if (!silent) Session.status = Engine.errOf(r, e)
@@ -368,7 +475,8 @@ class Actions(private val ctx: Context) {
             for (i in 1 until r.size) {
                 val p = r[i].split("\t")
                 if (p.size >= 2) rows.add(HitRow(p[0], p[1].ifBlank { "unreadable" },
-                    p.getOrElse(2) { "" }, p.getOrElse(3) { "0" }))
+                    p.getOrElse(2) { "" }, p.getOrElse(3) { "0" },
+                    p.getOrElse(4) { "" }))
             }
             if (rows.isNotEmpty() && rows.all { it.value == "unreadable" }) {
                 // Every candidate unreadable: target died (or unmapped all).
@@ -401,7 +509,14 @@ class Actions(private val ctx: Context) {
         return kotlin.math.abs(v) > 1_000_000_000_000L
     }
 
-    fun write(addr: String, type: String, value: String, key: String = "0", freeze: Boolean = false) {
+    fun write(
+        addr: String, type: String, value: String, key: String = "0",
+        freeze: Boolean = false, undoOriginal: String? = null,
+    ) {
+        if (undoOriginal != null && undoOriginal != value.trim()) {
+            Session.undoStack.add(UndoEntry(addr, type, undoOriginal, key))
+            while (Session.undoStack.size > 20) Session.undoStack.removeAt(0)
+        }
         val keyPart = if (key != "0" && key.isNotEmpty()) " 0x$key" else ""
         val cmd = (if (freeze) "freeze" else "write") + " 0x$addr $type ${value.trim()}$keyPart"
         run(cmd, if (freeze) "Freezing…" else "Writing…") {
@@ -436,6 +551,47 @@ class Actions(private val ctx: Context) {
         Session.testOriginal = null
     }
 
+    /** Undo the most recent write, restoring its original value. */
+    fun undoWrite() {
+        val e = Session.undoStack.lastOrNull() ?: return
+        Session.undoStack.removeAt(Session.undoStack.lastIndex)
+        if (e.addr in Session.frozen) unfreeze(e.addr)
+        write(e.addr, e.type, e.original, e.key)
+        Session.status = "Undone — 0x${e.addr} restored to ${e.original}"
+    }
+
+    /** Hex dump around an address for the hex view (addr-64, 256 bytes). */
+    fun dump(addr: String, cb: (String?) -> Unit) {
+        val start = (addr.toLongOrNull(16)?.minus(64))?.coerceAtLeast(0) ?: 0L
+        engine.async("dump 0x${start.toString(16)} 256") { r, _ ->
+            if (!Engine.isOk(r)) { cb(null); return@async }
+            val bytes = r.drop(1).joinToString("").chunked(2)
+                .mapNotNull { it.toIntOrNull(16) }
+            val sb = StringBuilder()
+            bytes.chunked(16).forEachIndexed { row, chunk ->
+                val rowAddr = start + row * 16
+                sb.append("0x").append(rowAddr.toString(16).padStart(12, '0')).append("  ")
+                sb.append(chunk.joinToString(" ") { "%02x".format(it) }.padEnd(47))
+                sb.append("  ")
+                sb.append(chunk.joinToString("") {
+                    if (it in 32..126) it.toChar().toString() else "."
+                })
+                if (rowAddr <= (addr.toLongOrNull(16) ?: 0) &&
+                    (addr.toLongOrNull(16) ?: 0) < rowAddr + 16) sb.append("  ←")
+                sb.append("\n")
+            }
+            cb(sb.toString().trimEnd())
+        }
+    }
+
+    /** Re-resolve a saved module+offset entry to a live address. */
+    fun resolveModule(entry: SavedEntry, cb: (String?) -> Unit) {
+        if (entry.module.isEmpty() || entry.moduleOffset.isEmpty()) { cb(null); return }
+        engine.async("resolve 0x${entry.moduleOffset} ${entry.module}") { r, _ ->
+            cb(if (Engine.isOk(r)) r[0].removePrefix("OK ").trim() else null)
+        }
+    }
+
     fun unfreeze(addr: String) = run("unfreeze 0x$addr", "Unfreezing…") {
         Session.frozen.remove(addr)
         Session.status = "Unfrozen 0x$addr"
@@ -455,8 +611,214 @@ class Actions(private val ctx: Context) {
         }
     }
 
+    /** Batch write/freeze every current result hit. */
+    fun batchWrite(value: String, freeze: Boolean) {
+        if (Session.pid < 0 || Session.count <= 0) {
+            Session.status = "No results to batch-write"; return
+        }
+        val cmd = (if (freeze) "freezeall" else "writeall") +
+            " ${Session.scanType} ${value.trim()}"
+        run(cmd, if (freeze) "Freezing all…" else "Writing all…") { r ->
+            val n = parseCount(r)
+            Session.status = (if (freeze) "Froze " else "Wrote ") +
+                "$n results = ${value.trim()}"
+            if (freeze) syncFrozen()
+            loadResults(silent = true)
+        }
+    }
+
+    /** Multi-level pointer chain scan; rows: addr, offs, region, moduleRef. */
+    fun ptrChainScan(addr: String, depth: Int, cb: (List<List<String>>) -> Unit) {
+        run("ptrchain 0x$addr ${Session.region} $depth", "Pointer chain scan (depth $depth)…") { r ->
+            Session.status = "Pointer chains: ${parseCount(r)} (module-backed first)"
+            cb(r.drop(1).map { it.split("\t") })
+        }
+    }
+
+    /** Walk a saved pointer chain to its live address. */
+    fun resolveChain(entry: SavedEntry, cb: (String?) -> Unit) {
+        if (entry.chain.isEmpty()) { resolveModule(entry, cb); return }
+        val offs = entry.chain.split(",").mapNotNull { it.toLongOrNull(16) }
+        if (offs.isEmpty()) { cb(null); return }
+        resolveModule(entry) { base ->
+            val baseAddr = base?.toLongOrNull(16)
+            if (baseAddr == null) { cb(null); return@resolveModule }
+            fun step(addr: Long, i: Int) {
+                if (i >= offs.lastIndex) {
+                    cb((addr + offs[i]).toString(16)); return
+                }
+                read((addr + offs[i]).toString(16), "i64") { v ->
+                    val next = v?.toLongOrNull()
+                    if (next == null || next == 0L) cb(null) else step(next, i + 1)
+                }
+            }
+            step(baseAddr, 0)
+        }
+    }
+
+    private var monitorRunning = false
+    private var reattaching = false
+    /** Saved entries frozen in the current process, snapshotted while it
+     *  lives so their freezes can be restored after a restart. Raw frozen
+     *  addresses cannot be restored — ASLR moves them — so only entries
+     *  that re-resolve via module/chain are kept. */
+    private var frozenSavedSnapshot: List<SavedEntry> = emptyList()
+    private var waitingAnnounced = false
+
+    private fun snapshotFrozenSaved() {
+        if (Session.frozen.isEmpty()) { frozenSavedSnapshot = emptyList(); return }
+        val mine = Session.saved.toList().filter {
+            it.matchesCurrent() && (it.module.isNotEmpty() || it.chain.isNotEmpty())
+        }
+        if (mine.isEmpty()) { frozenSavedSnapshot = emptyList(); return }
+        val found = ArrayList<SavedEntry>()
+        var pending = mine.size
+        mine.forEach { e ->
+            resolveChain(e) { addr ->
+                if (addr != null && addr in Session.frozen) found.add(e)
+                if (--pending == 0) frozenSavedSnapshot = found
+            }
+        }
+    }
+
+    private fun restoreFrozenSaved() {
+        val restore = frozenSavedSnapshot
+        if (restore.isEmpty()) return
+        restore.forEach { e ->
+            resolveChain(e) { addr ->
+                if (addr != null) write(addr, e.type, e.value, e.key, freeze = true)
+            }
+        }
+        Session.status = "Reattached — restoring ${restore.size} frozen saved " +
+            if (restore.size == 1) "entry" else "entries"
+    }
+
+    /**
+     * Auto-reattach: while attached, poll the helper every 4s; if the
+     * target died and the same package reappears, attach to it again and
+     * restore freezes of saved entries that re-resolve. Toggle in
+     * Settings > Engine.
+     */
+    fun startReattachMonitor() {
+        if (monitorRunning) return
+        monitorRunning = true
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun tick() {
+            handler.postDelayed({ tick() }, 4000)
+            if (!prefs.autoReattach || Session.pid < 0 || reattaching ||
+                Session.busy || !Session.connected) return
+            engine.async("alive") { r, _ ->
+                if (!Engine.isOk(r)) return@async
+                if (r[0].contains(" 1")) {
+                    waitingAnnounced = false
+                    snapshotFrozenSaved()
+                    return@async
+                }
+                val pkg = Session.procPkg
+                if (pkg.isEmpty()) return@async
+                reattaching = true
+                if (!waitingAnnounced) {
+                    waitingAnnounced = true
+                    Session.status = "${Session.procName} closed — waiting for it to return…"
+                }
+                loadProcesses(quiet = true, onError = { reattaching = false }) { procs ->
+                    reattaching = false
+                    val back = procs.firstOrNull { it.pkg == pkg && it.suffix.isEmpty() }
+                        ?: procs.firstOrNull { it.pkg == pkg }
+                    if (back != null && back.pid != Session.pid) {
+                        waitingAnnounced = false
+                        attach(back)
+                        // attach() is async; restore once it lands. The
+                        // helper rejects writes until the new pid is set,
+                        // so poll briefly instead of racing it.
+                        var tries = 0
+                        fun awaitAttach() {
+                            if (Session.pid == back.pid && !Session.busy) {
+                                restoreFrozenSaved()
+                            } else if (++tries <= 20) {
+                                handler.postDelayed({ awaitAttach() }, 250)
+                            }
+                        }
+                        handler.postDelayed({ awaitAttach() }, 250)
+                    }
+                }
+            }
+        }
+        tick()
+    }
+
     fun applyFreezeInterval() {
         if (Session.connected) engine.async("freezeinterval ${prefs.freezeMs}") { _, _ -> }
+    }
+
+    /**
+     * Small script console: one command per line, run sequentially against
+     * the helper. Lines: read/write/freeze/unfreeze 0xADDR type [value] [key],
+     * search type region mode [value] [extra], refine mode [value] [extra],
+     * count, results [n], sleep ms, print text, # comment.
+     */
+    fun runScript(script: String) {
+        if (Session.scriptRunning) return
+        val lines = script.lines().map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+        if (lines.isEmpty()) { Session.scriptOutput = "Nothing to run"; return }
+        Session.scriptRunning = true
+        Session.scriptOutput = ""
+        fun out(s: String) {
+            Session.scriptOutput =
+                (Session.scriptOutput + s + "\n").takeLast(8000)
+        }
+        fun step(i: Int) {
+            if (i >= lines.size) {
+                Session.scriptRunning = false
+                out("— done —")
+                loadResults(silent = true)
+                return
+            }
+            val line = lines[i]
+            val tok = line.split(Regex("\\s+"))
+            when (tok[0]) {
+                "print" -> { out(line.removePrefix("print").trim()); step(i + 1) }
+                "sleep" -> {
+                    val ms = tok.getOrNull(1)?.toLongOrNull()?.coerceIn(0, 10000) ?: 0
+                    android.os.Handler(android.os.Looper.getMainLooper())
+                        .postDelayed({ step(i + 1) }, ms)
+                }
+                "read", "write", "freeze", "unfreeze", "count", "results",
+                "search", "refine" -> {
+                    val cmd = when (tok[0]) {
+                        "search" -> {
+                            // search type region mode [value] [extra]
+                            if (tok.size < 4) null
+                            else if (tok[3] in listOf("aob", "text"))
+                                "${tok[3]} ${tok[2]} " + tok.drop(4).joinToString(" ")
+                            else "scan ${tok[1]} ${tok[2]} ${tok[3]} " +
+                                tok.drop(4).joinToString(" ")
+                        }
+                        "results" -> "results 0 ${tok.getOrNull(1) ?: "20"}"
+                        else -> line
+                    }
+                    if (cmd == null) {
+                        out("✗ $line — usage: search type region mode [value] [extra]")
+                        step(i + 1)
+                    } else {
+                        out("> $line")
+                        engine.async(cmd.trim()) { r, e ->
+                            if (Engine.isOk(r)) r.take(25).forEach { out(it) }
+                            else out("✗ " + Engine.errOf(r, e))
+                            if (tok[0] == "search" || tok[0] == "refine")
+                                Session.count = parseCount(r ?: emptyList())
+                            step(i + 1)
+                        }
+                    }
+                }
+                else -> {
+                    out("✗ unknown command: ${tok[0]}")
+                    step(i + 1)
+                }
+            }
+        }
+        step(0)
     }
 
     private fun parseCount(r: List<String>): Long =

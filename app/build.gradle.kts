@@ -22,20 +22,24 @@ android {
         applicationId = "dev.rhineix.nexscope"
         minSdk = 26
         targetSdk = 36
-        // CI passes these from the release tag; defaults match v2.3.0.
-        versionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toInt() ?: 20300
-        versionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "2.3.0"
+        // CI passes these from the release tag; defaults match v2.6.1.
+        versionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toInt() ?: 20601
+        versionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "2.6.1"
         ndk { abiFilters.add("arm64-v8a") }
     }
 
     signingConfigs {
         create("release") {
-            val ks = rootProject.file("private/nexmem.jks")
+            val ks = rootProject.file("private/RHine.jks")
+                .takeIf { it.isFile } ?: rootProject.file("private/nexmem.jks")
             if (ks.isFile) {
                 storeFile = ks
                 storePassword = signingProps.getProperty("STOREPASS")
+                    ?: signingProps.getProperty("KEYSTORE_PASSWORD")
                 keyAlias = signingProps.getProperty("ALIAS")
+                    ?: signingProps.getProperty("KEY_ALIAS")
                 keyPassword = signingProps.getProperty("KEYPASS")
+                    ?: signingProps.getProperty("KEY_PASSWORD")
             }
         }
     }
@@ -92,6 +96,7 @@ dependencies {
     implementation("io.github.suqi8.coui.kmp:coui-ui-android:$coui")
     implementation("io.github.suqi8.coui.kmp:coui-preference-android:$coui")
     implementation("io.github.suqi8.coui.kmp:coui-icons-android:$coui")
+    implementation("io.github.suqi8.coui.kmp:coui-blur-android:$coui")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")

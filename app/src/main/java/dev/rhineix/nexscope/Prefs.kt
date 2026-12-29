@@ -8,7 +8,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import io.github.suqi8.coui.kmp.theme.ColorSchemeMode
+import io.github.suqi8.coui.kmp.theme.DarkStyle
+import io.github.suqi8.coui.kmp.theme.ThemeColorSpec
 import io.github.suqi8.coui.kmp.theme.ThemeController
+import io.github.suqi8.coui.kmp.theme.ThemePaletteStyle
 
 /** Persisted customization, applied live to the app and the overlay. */
 class Prefs private constructor(ctx: Context) {
@@ -67,11 +70,47 @@ class Prefs private constructor(ctx: Context) {
         private set
     var fuzzyMode by mutableIntStateOf(sp.getInt("fuzzyMode", 0)) // 0 abs 0.5, 1 = 1%, 2 custom
         private set
+    var paletteStyle by mutableIntStateOf(sp.getInt("paletteStyle", 0))
+        private set
+    var colorSpec by mutableIntStateOf(sp.getInt("colorSpec", 0)) // 0 Spec2021 1 Spec2025
+        private set
+    var darkStyle by mutableIntStateOf(sp.getInt("darkStyle", 0)) // 0 Enhanced 1 Medium 2 Gentle
+        private set
+    var panelHeightPct by mutableIntStateOf(sp.getInt("panelHeightPct", 94))
+        private set
+    var showDragHandle by mutableStateOf(sp.getBoolean("showDragHandle", true))
+        private set
+    var panelBorder by mutableStateOf(sp.getBoolean("panelBorder", true))
+        private set
+    var bubbleShape by mutableIntStateOf(sp.getInt("bubbleShape", 0)) // 0 circle 1 squircle 2 rounded
+        private set
+    var bubbleBadge by mutableStateOf(sp.getBoolean("bubbleBadge", true))
+        private set
+    var bubbleSnap by mutableStateOf(sp.getBoolean("bubbleSnap", false))
+        private set
+    var startTab by mutableIntStateOf(sp.getInt("startTab", 0)) // Search/Saved/Script/Quick
+        private set
+    var rememberTab by mutableStateOf(sp.getBoolean("rememberTab", true))
+        private set
+    var lastTab by mutableIntStateOf(sp.getInt("lastTab", 0))
+        private set
+    var closeOnAttach by mutableStateOf(sp.getBoolean("closeOnAttach", false))
+        private set
+    var panelX by mutableIntStateOf(sp.getInt("panelX", -1))
+        private set
+    var panelY by mutableIntStateOf(sp.getInt("panelY", -1))
+        private set
+    var autoReattach by mutableStateOf(sp.getBoolean("autoReattach", true))
+        private set
+    var bubbleX by mutableIntStateOf(sp.getInt("bubbleX", 24))
+        private set
+    var bubbleY by mutableIntStateOf(sp.getInt("bubbleY", 300))
+        private set
 
     fun updateThemeMode(v: Int) { themeMode = v; sp.edit().putInt("themeMode", v).apply() }
     fun updateAccent(v: Int) { accent = v; sp.edit().putInt("accent", v).apply() }
     fun updatePanelOpacity(v: Float) {
-        panelOpacity = v.coerceIn(0.8f, 1f)
+        panelOpacity = v.coerceIn(0.6f, 1f)
         sp.edit().putFloat("panelOpacity", panelOpacity).apply()
     }
     fun updatePanelWidth(v: Int) { panelWidth = v; sp.edit().putInt("panelWidth", v).apply() }
@@ -87,6 +126,138 @@ class Prefs private constructor(ctx: Context) {
     fun updateCap(v: Int) { cap = v; sp.edit().putInt("cap", v).apply() }
     fun updateHexInput(v: Boolean) { hexInput = v; sp.edit().putBoolean("hexInput", v).apply() }
     fun updateFuzzyMode(v: Int) { fuzzyMode = v; sp.edit().putInt("fuzzyMode", v).apply() }
+    fun updatePaletteStyle(v: Int) { paletteStyle = v; sp.edit().putInt("paletteStyle", v).apply() }
+    fun updateColorSpec(v: Int) { colorSpec = v; sp.edit().putInt("colorSpec", v).apply() }
+    fun updateDarkStyle(v: Int) { darkStyle = v; sp.edit().putInt("darkStyle", v).apply() }
+    fun updatePanelHeightPct(v: Int) { panelHeightPct = v; sp.edit().putInt("panelHeightPct", v).apply() }
+    fun updateShowDragHandle(v: Boolean) { showDragHandle = v; sp.edit().putBoolean("showDragHandle", v).apply() }
+    fun updatePanelBorder(v: Boolean) { panelBorder = v; sp.edit().putBoolean("panelBorder", v).apply() }
+    fun updateBubbleShape(v: Int) { bubbleShape = v; sp.edit().putInt("bubbleShape", v).apply() }
+    fun updateBubbleBadge(v: Boolean) { bubbleBadge = v; sp.edit().putBoolean("bubbleBadge", v).apply() }
+    fun updateBubbleSnap(v: Boolean) { bubbleSnap = v; sp.edit().putBoolean("bubbleSnap", v).apply() }
+    fun updateStartTab(v: Int) { startTab = v; sp.edit().putInt("startTab", v).apply() }
+    fun updateRememberTab(v: Boolean) { rememberTab = v; sp.edit().putBoolean("rememberTab", v).apply() }
+    fun updateLastTab(v: Int) { lastTab = v; sp.edit().putInt("lastTab", v).apply() }
+    fun updateCloseOnAttach(v: Boolean) { closeOnAttach = v; sp.edit().putBoolean("closeOnAttach", v).apply() }
+
+    /** Panel/bubble appearance back to defaults (theme + search prefs kept). */
+    fun resetPanelCustomization() {
+        updatePanelOpacity(0.97f); updatePanelWidth(360); updatePanelHeightPct(94)
+        updateCornerRadius(24); updateShowDragHandle(true); updatePanelBorder(true)
+        updateBubbleSize(56); updateBubbleOpacity(0.95f); updateBubbleShape(0)
+        updateBubbleBadge(true); updateBubbleSnap(false)
+    }
+
+    fun updatePanelPos(x: Int, y: Int) {
+        panelX = x; panelY = y
+        sp.edit().putInt("panelX", x).putInt("panelY", y).apply()
+    }
+
+    fun updateBubblePos(x: Int, y: Int) {
+        bubbleX = x; bubbleY = y
+        sp.edit().putInt("bubbleX", x).putInt("bubbleY", y).apply()
+    }
+
+    fun updateAutoReattach(v: Boolean) { autoReattach = v; sp.edit().putBoolean("autoReattach", v).apply() }
+
+    /** Per-game search session: pkg -> "type|region". */
+    fun gameSession(pkg: String): Pair<String, String>? {
+        val raw = sp.getString("gameSession:$pkg", null) ?: return null
+        val p = raw.split("|")
+        return if (p.size >= 2) p[0] to p[1] else null
+    }
+    fun storeGameSession(pkg: String, type: String, region: String) {
+        if (pkg.isNotEmpty()) sp.edit().putString("gameSession:$pkg", "$type|$region").apply()
+    }
+
+    /** Named scripts: name -> body, stored as one JSON object string. */
+    fun scriptsRaw(): String = sp.getString("scripts", "{}") ?: "{}"
+    fun storeScriptsRaw(s: String) { sp.edit().putString("scripts", s).apply() }
+
+    /** Whole-settings export/import (all prefs incl. saved + scripts). */
+    fun exportAll(): Map<String, Any?> = sp.all
+
+    fun exportJson(): String = org.json.JSONObject(exportAll()).toString(2)
+
+    /**
+     * Import a settings JSON. Numbers are coerced to the type already
+     * stored under each key: JSON parses 0.97 as Double and 360 as Int,
+     * and storing a Long where getInt() later reads would crash.
+     * Returns false when the text is not a JSON object.
+     */
+    fun importJson(text: String): Boolean {
+        val obj = try { org.json.JSONObject(text) } catch (_: Exception) { return false }
+        val values = HashMap<String, Any?>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            values[k] = obj.opt(k)
+        }
+        importAll(values)
+        reload()
+        return true
+    }
+
+    fun importAll(values: Map<String, Any?>) {
+        val existing = sp.all
+        val e = sp.edit()
+        for ((k, v) in values) {
+            when (existing[k]) {
+                is Int -> if (v is Number) e.putInt(k, v.toInt())
+                is Long -> if (v is Number) e.putLong(k, v.toLong())
+                is Float -> if (v is Number) e.putFloat(k, v.toFloat())
+                is Boolean -> if (v is Boolean) e.putBoolean(k, v)
+                is String -> if (v is String) e.putString(k, v)
+                else -> when (v) {
+                    is Boolean -> e.putBoolean(k, v)
+                    is Int -> e.putInt(k, v)
+                    is Long -> e.putLong(k, v)
+                    is Float -> e.putFloat(k, v)
+                    is Double -> e.putFloat(k, v.toFloat())
+                    is String -> e.putString(k, v)
+                }
+            }
+        }
+        e.apply()
+    }
+
+    /** Re-read every field from storage (after a settings import). */
+    fun reload() {
+        themeMode = sp.getInt("themeMode", 2)
+        accent = sp.getInt("accent", 0)
+        panelOpacity = sp.getFloat("panelOpacity", 0.97f)
+        panelWidth = sp.getInt("panelWidth", 360)
+        bubbleSize = sp.getInt("bubbleSize", 56)
+        bubbleOpacity = sp.getFloat("bubbleOpacity", 0.95f)
+        cornerRadius = sp.getInt("cornerRadius", 24)
+        refreshMs = sp.getInt("refreshMs", 2000)
+        defaultType = sp.getString("defaultType", "i32") ?: "i32"
+        defaultRegion = sp.getString("defaultRegion", "game") ?: "game"
+        haptics = sp.getBoolean("haptics", true)
+        freezeMs = sp.getInt("freezeMs", 80)
+        align = sp.getInt("align", 0)
+        cap = sp.getInt("cap", 4000000)
+        hexInput = sp.getBoolean("hexInput", false)
+        fuzzyMode = sp.getInt("fuzzyMode", 0)
+        paletteStyle = sp.getInt("paletteStyle", 0)
+        colorSpec = sp.getInt("colorSpec", 0)
+        darkStyle = sp.getInt("darkStyle", 0)
+        panelHeightPct = sp.getInt("panelHeightPct", 94)
+        showDragHandle = sp.getBoolean("showDragHandle", true)
+        panelBorder = sp.getBoolean("panelBorder", true)
+        bubbleShape = sp.getInt("bubbleShape", 0)
+        bubbleBadge = sp.getBoolean("bubbleBadge", true)
+        bubbleSnap = sp.getBoolean("bubbleSnap", false)
+        startTab = sp.getInt("startTab", 0)
+        rememberTab = sp.getBoolean("rememberTab", true)
+        lastTab = sp.getInt("lastTab", 0)
+        closeOnAttach = sp.getBoolean("closeOnAttach", false)
+        panelX = sp.getInt("panelX", -1)
+        panelY = sp.getInt("panelY", -1)
+        autoReattach = sp.getBoolean("autoReattach", true)
+        bubbleX = sp.getInt("bubbleX", 24)
+        bubbleY = sp.getInt("bubbleY", 300)
+    }
 
     fun savedRaw(): String = sp.getString("saved", "") ?: ""
     fun storeSavedRaw(s: String) { sp.edit().putString("saved", s).apply() }
@@ -97,12 +268,24 @@ class Prefs private constructor(ctx: Context) {
             instance ?: Prefs(ctx.applicationContext).also { instance = it }
         }
 
-        val accentNames = listOf("COUI Blue", "Blue", "Green", "Purple", "Amber", "Orange", "Pink", "Teal")
+        val accentNames = listOf(
+            "COUI Blue", "Blue", "Green", "Purple", "Amber", "Orange", "Pink", "Teal",
+            "Cyan", "Indigo", "Violet", "Red", "Lime", "Mint", "Brown", "Slate",
+        )
         val accentSeeds: List<Color?> = listOf(
             null,
             Color(0xFF3482FF), Color(0xFF36D167), Color(0xFF7C4DFF), Color(0xFFFFB21D),
             Color(0xFFFF5722), Color(0xFFE91E63), Color(0xFF00BCD4),
+            Color(0xFF00B0FF), Color(0xFF3D5AFE), Color(0xFFAA00FF), Color(0xFFFF1744),
+            Color(0xFFAEEA00), Color(0xFF00E5A0), Color(0xFF8D6E63), Color(0xFF607D8B),
         )
+        val paletteNames = listOf(
+            "Tonal Spot", "Neutral", "Vibrant", "Expressive", "Rainbow",
+            "Fruit Salad", "Monochrome", "Fidelity", "Content",
+        )
+        val darkStyleNames = listOf("Enhanced", "Medium", "Gentle")
+        val bubbleShapeNames = listOf("Circle", "Squircle", "Rounded square")
+        val startTabNames = listOf("Search", "Saved", "Script", "Quick")
     }
 }
 
@@ -114,5 +297,11 @@ fun Prefs.themeController(): ThemeController {
         2 -> if (seed == null) ColorSchemeMode.Dark else ColorSchemeMode.MonetDark
         else -> if (seed == null) ColorSchemeMode.System else ColorSchemeMode.MonetSystem
     }
-    return ThemeController(mode, keyColor = seed)
+    return ThemeController(
+        mode,
+        keyColor = seed,
+        colorSpec = if (colorSpec == 1) ThemeColorSpec.Spec2025 else ThemeColorSpec.Spec2021,
+        paletteStyle = ThemePaletteStyle.entries.getOrElse(paletteStyle) { ThemePaletteStyle.TonalSpot },
+        darkStyle = DarkStyle.entries.getOrElse(darkStyle) { DarkStyle.Enhanced },
+    )
 }

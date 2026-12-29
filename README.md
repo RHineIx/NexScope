@@ -11,12 +11,19 @@ A root memory editor for arm64 Android, with a floating in-game panel.
 
 - Process picker and attach over root
 - Exact, unknown, group, AoB and text search
-  (i8/i16/i32/i64/f32/f64, XOR and fuzzy options)
+  (i8/i16/i32/i64/f32/f64, XOR and fuzzy options), parallel scan with
+  cancel; partial results stay usable
 - Refine by changed / unchanged / increased / decreased / exact
-- Live result values, write, freeze, pointer scan, go to address
-- Saved entries with labels, JSON export/share
-- Floating bubble + panel (Search / Saved / Quick), theme and size options
-- Small built-in script console
+- Live result values, write with undo, freeze, batch write/freeze all
+  results, pointer scan and multi-level pointer chains (depth 2-4,
+  module-backed chains saved and re-resolved after restart), go to
+  address, hex view around an address
+- Saved entries with labels and module+offset references that re-resolve
+  after the game restarts, JSON export/share/import
+- Floating bubble + panel (Search / Saved / Script / Quick), theme and
+  size options, bubble position remembered
+- Script console with named saved scripts, per-game search sessions,
+  auto-reattach when the game returns, settings export/import
 
 ## Architecture
 

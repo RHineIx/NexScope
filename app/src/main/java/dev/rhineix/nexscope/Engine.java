@@ -82,8 +82,12 @@ public final class Engine {
         connected = true;
     }
 
+    private final Object writeLock = new Object();
+
     private List<String> requestLocked(String command) throws IOException {
-        out.write(command); out.write("\n"); out.flush();
+        synchronized (writeLock) {
+            out.write(command); out.write("\n"); out.flush();
+        }
         List<String> lines = new ArrayList<>();
         String line;
         while ((line = in.readLine()) != null) {
@@ -122,6 +126,20 @@ public final class Engine {
     }
 
     public void connect(Callback cb) { async("ping", cb); }
+
+    /**
+     * Fire-and-forget cancel for a running scan/refine: written directly,
+     * bypassing the single-thread request queue (which is blocked waiting
+     * for that scan). The helper sends no response to "cancel", so the
+     * protocol stays in sync and the scan returns partial results.
+     */
+    public void cancel() {
+        OutputStreamWriter w = out;
+        if (w == null) return;
+        synchronized (writeLock) {
+            try { w.write("cancel\n"); w.flush(); } catch (IOException ignored) {}
+        }
+    }
 
     public static boolean isOk(List<String> r) {
         return r != null && !r.isEmpty() && r.get(0).startsWith("OK");

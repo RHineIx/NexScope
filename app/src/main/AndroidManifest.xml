@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
->
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- coui-blur declares minSdk 33 (runtime shaders); glass is only used
+         when isRuntimeShaderSupported(), older devices keep opaque bars. -->
+    <uses-sdk tools:overrideLibrary="io.github.suqi8.coui.kmp.blur" />
 
 
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />

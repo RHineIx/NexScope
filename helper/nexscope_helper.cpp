@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
+#include <queue>
+#include <utility>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -68,40 +71,104 @@ static std::string formatRaw(Type t, uint64_t raw) {
 static uint64_t loadRaw(const uint8_t* p, Type t) {
     uint64_t v=0; memcpy(&v,p,typeSize(t)); return v;
 }
+static const char* typeName(Type t) {
+    switch (t) { case T_I8: return "i8"; case T_I16: return "i16";
+                 case T_I32: return "i32"; case T_I64: return "i64";
+                 case T_F32: return "f32"; case T_F64: return "f64";
+                 default: return "bytes"; }
+}
+// Cancel plumbing: the stdin reader thread counts cancellable commands
+// (scan/aob/text/refine/pointer) as it queues them; a fire-and-forget
+// "cancel" line records the latest such sequence number. The main thread
+// numbers the same commands as it starts them, so a cancel that arrives
+// before the scan even starts still cancels exactly that scan, and a
+// stale cancel never kills the next one.
+static std::atomic<long> g_scanSeq{0}, g_cancelSeq{0};
+static long g_activeSeq = 0;
+static bool cancelled() {
+    return g_activeSeq>0 && g_cancelSeq.load()>=g_activeSeq;
+}
 
 // ---------- memory IO ----------
 static int g_pid = -1;
+static long long g_pidStart = 0;  // /proc/<pid>/stat starttime at attach
 static int g_memFd = -1;
 static void closeMem() { if (g_memFd>=0) { close(g_memFd); g_memFd=-1; } }
+// Process start time (stat field 22). Distinguishes the attached process
+// from a later process that recycled its pid.
+static long long procStartTime(int pid) {
+    char path[64]; snprintf(path,sizeof path,"/proc/%d/stat",pid);
+    FILE* f=fopen(path,"r"); if(!f) return 0;
+    char buf[1024]={0}; size_t n=fread(buf,1,sizeof buf-1,f); fclose(f);
+    if (!n) return 0;
+    const char* p=strrchr(buf,')'); if(!p) return 0;
+    // Fields after comm start at field 3 (state); starttime is field 22,
+    // i.e. the 20th token after the closing paren.
+    p++;
+    for (int i=0;i<19;i++) { while(*p==' ') p++; while(*p && *p!=' ') p++; }
+    return strtoll(p,nullptr,10);
+}
+static bool targetAlive() {
+    return g_pid>0 && g_pidStart!=0 && procStartTime(g_pid)==g_pidStart;
+}
 static bool readMem(int pid, uint64_t addr, void* buf, size_t len) {
-    struct iovec local{buf,len};
-    struct iovec remote{(void*)(uintptr_t)addr,len};
-    ssize_t n = process_vm_readv(pid,&local,1,&remote,1,0);
-    if (n==(ssize_t)len) return true;
+    uint8_t* dst=(uint8_t*)buf; size_t done=0;
+    while (done<len) {
+        struct iovec local{dst+done,len-done};
+        struct iovec remote{(void*)(uintptr_t)(addr+done),len-done};
+        ssize_t n = process_vm_readv(pid,&local,1,&remote,1,0);
+        if (n<=0) break;
+        done+=(size_t)n;
+    }
+    if (done==len) return true;
+    int fd=-1; bool ownFd=false;
     if (pid==g_pid) {
         if (g_memFd<0) { char path[64]; snprintf(path,sizeof path,"/proc/%d/mem",pid); g_memFd=open(path,O_RDWR); }
-        if (g_memFd>=0 && pread(g_memFd,buf,len,(off_t)addr)==(ssize_t)len) return true;
+        fd=g_memFd;
     } else {
         char path[64]; snprintf(path,sizeof path,"/proc/%d/mem",pid);
-        int fd=open(path,O_RDONLY);
-        if (fd>=0) { bool ok=pread(fd,buf,len,(off_t)addr)==(ssize_t)len; close(fd); if(ok) return true; }
+        fd=open(path,O_RDONLY); ownFd=fd>=0;
     }
-    return false;
+    bool ok=false;
+    if (fd>=0) {
+        done=0;
+        while (done<len) {
+            ssize_t n=pread(fd,dst+done,len-done,(off_t)(addr+done));
+            if (n<=0) break;
+            done+=(size_t)n;
+        }
+        ok = done==len;
+    }
+    if (ownFd) close(fd);
+    return ok;
 }
 static bool writeMem(int pid, uint64_t addr, const void* buf, size_t len) {
-    struct iovec local{(void*)buf,len};
-    struct iovec remote{(void*)(uintptr_t)addr,len};
-    ssize_t n = process_vm_writev(pid,&local,1,&remote,1,0);
-    if (n==(ssize_t)len) return true;
+    const uint8_t* src=(const uint8_t*)buf; size_t done=0;
+    while (done<len) {
+        struct iovec local{(void*)(src+done),len-done};
+        struct iovec remote{(void*)(uintptr_t)(addr+done),len-done};
+        ssize_t n = process_vm_writev(pid,&local,1,&remote,1,0);
+        if (n<=0) break;
+        done+=(size_t)n;
+    }
+    if (done==len) return true;
     if (pid==g_pid) {
         if (g_memFd<0) { char path[64]; snprintf(path,sizeof path,"/proc/%d/mem",pid); g_memFd=open(path,O_RDWR); }
-        if (g_memFd>=0 && pwrite(g_memFd,buf,len,(off_t)addr)==(ssize_t)len) return true;
+        if (g_memFd>=0) {
+            done=0;
+            while (done<len) {
+                ssize_t n=pwrite(g_memFd,src+done,len-done,(off_t)(addr+done));
+                if (n<=0) break;
+                done+=(size_t)n;
+            }
+            return done==len;
+        }
     }
     return false;
 }
 
 // ---------- maps / regions ----------
-struct Region { uint64_t start,end; char perms[5]; std::string path; };
+struct Region { uint64_t start,end,offset; char perms[5]; std::string path; };
 static std::vector<Region> readMaps(int pid) {
     std::vector<Region> out;
     char path[64]; snprintf(path,sizeof path,"/proc/%d/maps",pid);
@@ -111,7 +178,7 @@ static std::vector<Region> readMaps(int pid) {
         Region r; unsigned long long s,e,off; char perms[8]={0}; char pth[768]={0};
         int n=sscanf(line,"%llx-%llx %7s %llx %*s %*s %767[^\n]",&s,&e,perms,&off,pth);
         if (n<3) continue;
-        r.start=s; r.end=e; memcpy(r.perms,perms,4); r.perms[4]=0;
+        r.start=s; r.end=e; r.offset=off; memcpy(r.perms,perms,4); r.perms[4]=0;
         if (n>=5) { const char* p=pth; while(*p==' ') p++; r.path=p; }
         out.push_back(r);
     }
@@ -141,10 +208,41 @@ static bool regionMatch(const Region& r, const std::string& cat, bool needWrite)
     if (cat=="code") return r.perms[2]=='x';
     return false;
 }
+static const Region* regionFor(uint64_t addr, const std::vector<Region>& maps) {
+    // maps are sorted by start; binary search instead of a linear scan
+    // (results formatting calls this once per displayed row).
+    size_t lo=0, hi=maps.size();
+    while (lo<hi) {
+        size_t mid=(lo+hi)/2;
+        if (addr<maps[mid].start) hi=mid;
+        else if (addr>=maps[mid].end) lo=mid+1;
+        else return &maps[mid];
+    }
+    return nullptr;
+}
 static std::string regionNameFor(uint64_t addr, const std::vector<Region>& maps) {
-    for (auto& r: maps) if (addr>=r.start && addr<r.end)
-        return r.path.empty() ? std::string("[anon]") : r.path;
-    return "?";
+    const Region* r=regionFor(addr,maps);
+    if (!r) return "?";
+    return r->path.empty() ? std::string("[anon]") : r->path;
+}
+// Stable reference for a file-backed address: "<path>+0x<file offset>".
+// Survives ASLR / game restart (same library build), unlike a raw address.
+static std::string moduleRefFor(uint64_t addr, const std::vector<Region>& maps) {
+    const Region* r=regionFor(addr,maps);
+    if (!r || r->path.empty() || r->path[0]!='/') return "";
+    uint64_t fileOff = addr - (r->start - r->offset);
+    char buf[32]; snprintf(buf,sizeof buf,"+0x%llx",(unsigned long long)fileOff);
+    return r->path + buf;
+}
+static bool resolveModuleRef(const std::string& path, uint64_t fileOff, uint64_t& addr) {
+    for (auto& r : readMaps(g_pid)) {
+        if (r.path!=path) continue;
+        if (fileOff>=r.offset && fileOff<r.offset+(r.end-r.start)) {
+            addr = r.start + (fileOff - r.offset);
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------- state ----------
@@ -158,49 +256,110 @@ static int g_align = 0;              // 0 = type size
 static bool g_xor = false;           // hits are XOR-encoded; aux = key
 static std::atomic<int> g_freezeMs{80};
 
-struct Frozen { int pid; Type type; uint64_t raw; };
-static std::map<uint64_t,Frozen> g_frozen;
+// Bumped whenever the hit set changes; invalidates the results-order cache.
+static uint64_t g_hitsVersion = 0;
+static uint64_t g_cacheVersion = ~0ULL;
+static bool g_cacheHasMatch = false;
+static uint64_t g_cacheMatchRaw = 0;
+static std::vector<size_t> g_cacheOrder;
+static size_t g_cacheMatchCount = 0, g_cacheUnreadable = 0;
+
+struct Frozen { Type type; uint64_t raw; long long start; };
+// Keyed by (pid, addr): the same address frozen in two processes must not
+// overwrite each other, and entries survive re-attach so the UI can resync.
+static std::map<std::pair<int,uint64_t>,Frozen> g_frozen;
 static std::mutex g_frozenMu;
 static std::atomic<bool> g_run{true};
 static void freezeLoop() {
     while (g_run) {
         { std::lock_guard<std::mutex> lk(g_frozenMu);
           for (auto it = g_frozen.begin(); it != g_frozen.end(); ) {
-              // Auto-stop when the target died or the address went
-              // unreadable: hammering a dead/recycled address corrupts
-              // whatever now lives there.
+              // Auto-stop when the target died, its pid was recycled
+              // (starttime changed) or the address went unreadable:
+              // hammering a dead/recycled address corrupts whatever
+              // now lives there.
+              int pid=it->first.first; uint64_t addr=it->first.second;
               uint8_t probe[8];
-              bool alive = kill(it->second.pid, 0) == 0;
-              if (!alive || !readMem(it->second.pid, it->first, probe,
-                                     typeSize(it->second.type))) {
+              bool alive = procStartTime(pid)==it->second.start && it->second.start!=0;
+              if (!alive || !readMem(pid, addr, probe, typeSize(it->second.type))) {
                   it = g_frozen.erase(it);
                   continue;
               }
               uint64_t raw=it->second.raw;
-              writeMem(it->second.pid, it->first, &raw, typeSize(it->second.type));
+              writeMem(pid, addr, &raw, typeSize(it->second.type));
               ++it;
           } }
         usleep(g_freezeMs.load()*1000);
     }
 }
 
-// Iterate readable chunks of matching regions; cb(base, buf, len) with overlap handled by caller margin.
+// Parallel scan of matching regions. cb(base, buf, total, mainLen, out,
+// hitCount) appends to a thread-local hit list; results are merged and
+// sorted by address at the end, so ordering matches the old serial scan.
+// A chunk that fails as a whole (one guard/unmapped page inside it) is
+// retried page by page and only its readable runs are scanned, instead of
+// silently dropping up to 4MB of candidates.
 template <typename F>
 static void scanRegions(const std::string& cat, bool needWrite, size_t overlap, F&& cb) {
-    auto maps = readMaps(g_pid);
-    std::vector<uint8_t> buf(kChunk + overlap);
-    for (auto& r : maps) {
+    struct Chunk { uint64_t addr; size_t want; size_t total; };
+    std::vector<Chunk> chunks;
+    for (auto& r : readMaps(g_pid)) {
         if (!regionMatch(r,cat,needWrite)) continue;
         uint64_t addr = r.start;
         while (addr < r.end) {
             size_t want = (size_t)std::min<uint64_t>(kChunk, r.end-addr);
             size_t total = want;
             if (addr+want < r.end) total = std::min<size_t>(want+overlap, (size_t)(r.end-addr));
-            if (readMem(g_pid, addr, buf.data(), total)) cb(addr, buf.data(), total, want);
+            chunks.push_back({addr,want,total});
             addr += want;
-            if (g_hits.size()>=g_cap) { g_truncated=true; return; }
         }
     }
+    unsigned hw = std::thread::hardware_concurrency();
+    size_t nThreads = std::max<size_t>(1, std::min<size_t>({hw?hw:4, 8, chunks.size()}));
+    std::atomic<size_t> next{0}, hitCount{0};
+    std::vector<std::vector<Hit>> locals(nThreads);
+    auto worker = [&](size_t tid) {
+        std::vector<uint8_t> buf(kChunk + overlap);
+        auto& out = locals[tid];
+        const size_t page = 4096;
+        size_t idx;
+        while ((idx=next.fetch_add(1)) < chunks.size()) {
+            if (cancelled() || hitCount.load()>=g_cap) return;
+            const Chunk& c = chunks[idx];
+            if (readMem(g_pid, c.addr, buf.data(), c.total)) {
+                cb(c.addr, buf.data(), c.total, c.want, out, hitCount);
+                continue;
+            }
+            // Page-by-page fallback over contiguous readable runs.
+            size_t runStart=0; bool inRun=false;
+            auto flush=[&](size_t runEnd){
+                if (!inRun || runStart>=c.want) return;
+                size_t mainLen=std::min(c.want-runStart, runEnd-runStart);
+                cb(c.addr+runStart, buf.data()+runStart, runEnd-runStart,
+                   mainLen, out, hitCount);
+            };
+            size_t off=0;
+            while (off<c.total) {
+                size_t len=std::min(page-((c.addr+off)%page), c.total-off);
+                if (readMem(g_pid, c.addr+off, buf.data()+off, len)) {
+                    if (!inRun) { inRun=true; runStart=off; }
+                } else { flush(off); inRun=false; }
+                off+=len;
+            }
+            flush(c.total);
+        }
+    };
+    if (nThreads==1) worker(0);
+    else {
+        std::vector<std::thread> pool;
+        for (size_t i=0;i<nThreads;i++) pool.emplace_back(worker,i);
+        for (auto& t:pool) t.join();
+    }
+    for (auto& v:locals) g_hits.insert(g_hits.end(),v.begin(),v.end());
+    std::sort(g_hits.begin(),g_hits.end(),
+              [](const Hit& a,const Hit& b){return a.addr<b.addr;});
+    if (g_hits.size()>g_cap) { g_hits.resize(g_cap); g_truncated=true; }
+    if (hitCount.load()>=g_cap) g_truncated=true;
 }
 
 // Trailing scan options: align=<1|2|4|8> cap=<n>. Returns step for a type size.
@@ -265,13 +424,41 @@ static std::string procName(int pid) {
 int main() {
     setvbuf(stdout,nullptr,_IOLBF,0);
     std::thread freezer(freezeLoop);
+    // Reader thread: queues command lines for the main thread, except
+    // "cancel", which is fire-and-forget (no response, so the protocol
+    // stays in sync) and flags the running scan/refine to stop. Without
+    // this a long scan could never be interrupted, because the main
+    // thread would not read stdin until it finished.
+    std::queue<std::string> queue;
+    std::mutex queueMu;
+    std::condition_variable queueCv;
+    bool stdinDone=false;
+    std::thread reader([&]{
+        char* rawLine=nullptr; size_t cap=0; ssize_t len;
+        while ((len=getline(&rawLine,&cap,stdin))>=0) {
+            std::string l=trim(std::string(rawLine,(size_t)len));
+            if (l.empty()) continue;
+            if (l=="cancel") { g_cancelSeq=g_scanSeq.load(); continue; }
+            { std::string first=l.substr(0,l.find(' '));
+              if (first=="scan"||first=="aob"||first=="text"||
+                  first=="refine"||first=="pointer"||first=="ptrchain") g_scanSeq++; }
+            { std::lock_guard<std::mutex> lk(queueMu); queue.push(l); }
+            queueCv.notify_one();
+        }
+        { std::lock_guard<std::mutex> lk(queueMu); stdinDone=true; }
+        queueCv.notify_one();
+    });
+    reader.detach();
     std::string line;
-    char* rawLine=nullptr; size_t cap=0; ssize_t len;
-    while ((len=getline(&rawLine,&cap,stdin))>=0) {
-        line = trim(std::string(rawLine, (size_t)len));
-        if (line.empty()) continue;
+    while (true) {
+        { std::unique_lock<std::mutex> lk(queueMu);
+          queueCv.wait(lk,[&]{ return !queue.empty() || stdinDone; });
+          if (queue.empty()) break;
+          line=queue.front(); queue.pop(); }
         auto tok = split(line);
         const std::string& cmd = tok[0];
+        if (cmd=="scan"||cmd=="aob"||cmd=="text"||cmd=="refine"||cmd=="pointer"||cmd=="ptrchain")
+            g_activeSeq++;
 
         if (cmd=="quit") { ok(); endResp(); break; }
         else if (cmd=="ping") { ok("pong uid="+std::to_string(getuid())); }
@@ -299,7 +486,9 @@ int main() {
             int pid=atoi(tok[1].c_str());
             std::string name=procName(pid);
             if (name.empty()) err("no such process");
-            else { closeMem(); g_pid=pid; g_hits.clear(); ok(std::to_string(pid)+" "+name); }
+            else { closeMem(); g_pid=pid; g_pidStart=procStartTime(pid);
+                   g_hits.clear(); g_hitsVersion++;
+                   ok(std::to_string(pid)+" "+name); }
         }
         else if (g_pid<0 && cmd!="ping" && cmd!="list" && cmd!="sysinfo") err("not attached");
         else if (cmd=="maps") {
@@ -309,7 +498,7 @@ int main() {
         }
         else if (cmd=="scan" && tok.size()>=4) {
             Type t; if(!parseType(tok[1],t)) { err("bad type"); endResp(); continue; }
-            g_type=t; g_bytesLen=0; g_hits.clear(); g_truncated=false; g_xor=false;
+            g_type=t; g_bytesLen=0; g_hits.clear(); g_truncated=false; g_xor=false; g_hitsVersion++;
             const std::string& cat=tok[2]; const std::string& mode=tok[3];
             int sz=typeSize(t);
             int step=scanStep(sz,tok);
@@ -317,39 +506,39 @@ int main() {
             if (mode=="exact" && tok.size()>=5) {
                 bool pok; uint64_t want=parseRaw(t,tok[4],pok);
                 if(!pok){err("bad value");endResp();continue;}
-                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
-                        if (valAt(buf,i)==want) { g_hits.push_back({base+i,want,0});
-                            if(g_hits.size()>=g_cap) return; }
+                        if (valAt(buf,i)==want) { out.push_back({base+i,want,0});
+                            if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
             } else if (mode=="unknown") {
-                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
-                        g_hits.push_back({base+i,valAt(buf,i),0});
-                        if(g_hits.size()>=g_cap) return;
+                        out.push_back({base+i,valAt(buf,i),0});
+                        if(hitCount.fetch_add(1)+1>=g_cap) return;
                     }});
             } else if (mode=="range" && tok.size()>=6) {
                 bool p1,p2; uint64_t loR=parseRaw(t,tok[4],p1), hiR=parseRaw(t,tok[5],p2);
                 if(!p1||!p2){err("bad range");endResp();continue;}
                 double lo=rawAsDouble(t,loR), hi=rawAsDouble(t,hiR);
                 if (lo>hi) std::swap(lo,hi);
-                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
                         uint64_t raw=valAt(buf,i); double v=rawAsDouble(t,raw);
-                        if (v>=lo && v<=hi) { g_hits.push_back({base+i,raw,0});
-                            if(g_hits.size()>=g_cap) return; }
+                        if (v>=lo && v<=hi) { out.push_back({base+i,raw,0});
+                            if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
             } else if (mode=="fuzzy" && tok.size()>=6) {
                 bool pok; uint64_t wantR=parseRaw(t,tok[4],pok);
                 double tol=strtod(tok[5].c_str(),nullptr);
                 if(!pok||tol<0){err("bad fuzzy");endResp();continue;}
                 double want=rawAsDouble(t,wantR);
-                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
                         uint64_t raw=valAt(buf,i); double v=rawAsDouble(t,raw);
                         if (std::isfinite(v) && std::fabs(v-want)<=tol) {
-                            g_hits.push_back({base+i,raw,0});
-                            if(g_hits.size()>=g_cap) return; }
+                            out.push_back({base+i,raw,0});
+                            if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
             } else if (mode=="xor" && tok.size()>=6) {
                 // Stored = plain XOR key (key supplied, decimal or 0x hex).
@@ -359,10 +548,10 @@ int main() {
                 uint64_t mask = sz==8 ? ~0ULL : ((1ULL<<(sz*8))-1);
                 key &= mask; uint64_t stored=(plain^key)&mask;
                 g_xor=true;
-                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
-                        if (valAt(buf,i)==stored) { g_hits.push_back({base+i,stored,key});
-                            if(g_hits.size()>=g_cap) return; }
+                        if (valAt(buf,i)==stored) { out.push_back({base+i,stored,key});
+                            if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
             } else if (mode=="xorauto" && tok.size()>=5) {
                 // Differential encrypted search: every slot is a candidate whose
@@ -372,11 +561,11 @@ int main() {
                 bool pok; uint64_t plain=parseRaw(t,tok[4],pok);
                 if(!pok){err("bad value");endResp();continue;}
                 g_xor=true;
-                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
                         uint64_t stored=valAt(buf,i);
-                        g_hits.push_back({base+i,stored,stored^plain});
-                        if(g_hits.size()>=g_cap) return;
+                        out.push_back({base+i,stored,stored^plain});
+                        if(hitCount.fetch_add(1)+1>=g_cap) return;
                     }});
             } else if (mode=="group" && tok.size()>=5) {
                 std::vector<uint64_t> vals; bool pok=true;
@@ -387,7 +576,7 @@ int main() {
                     if(c==std::string::npos) break; pos=c+1; }
                 if(!pok||vals.size()<2){err("bad group");endResp();continue;}
                 const size_t window=256;
-                scanRegions(cat,true,window,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+                scanRegions(cat,true,window,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
                         if (valAt(buf,i)!=vals[0]) continue;
                         bool all=true;
@@ -397,11 +586,11 @@ int main() {
                                 if (valAt(buf,j)==vals[v]) { found=true; break; }
                             all=found;
                         }
-                        if (all) { g_hits.push_back({base+i,vals[0],0});
-                            if(g_hits.size()>=g_cap) return; }
+                        if (all) { out.push_back({base+i,vals[0],0});
+                            if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
             } else { err("bad scan mode"); endResp(); continue; }
-            ok(std::to_string(g_hits.size())+(g_truncated?" truncated":""));
+            ok(std::to_string(g_hits.size())+(g_truncated?" truncated":"")+(cancelled()?" cancelled":""));
         }
         else if (cmd=="aob" && tok.size()>=3) {
             const std::string& cat=tok[1];
@@ -412,16 +601,16 @@ int main() {
                 else pat.push_back((int)strtol(s.substr(i,2).c_str(),nullptr,16));
             }
             if (pat.empty()) { err("bad pattern"); endResp(); continue; }
-            g_type=T_BYTES; g_bytesLen=(int)pat.size(); g_hits.clear(); g_truncated=false; g_xor=false; scanStep(1,tok);
-            scanRegions(cat,false,pat.size(),[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+            g_type=T_BYTES; g_bytesLen=(int)pat.size(); g_hits.clear(); g_truncated=false; g_xor=false; g_hitsVersion++; scanStep(1,tok);
+            scanRegions(cat,false,pat.size(),[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                 for (size_t i=0;i+pat.size()<=total && i<mainLen;i++) {
                     bool m=true;
                     for (size_t j=0;j<pat.size();j++) if (pat[j]>=0 && buf[i+j]!=(uint8_t)pat[j]) { m=false; break; }
                     if (m) { uint64_t raw=0; memcpy(&raw,buf+i,std::min<size_t>(pat.size(),8));
-                        g_hits.push_back({base+i,raw});
-                        if(g_hits.size()>=g_cap) return; }
+                        out.push_back({base+i,raw});
+                        if(hitCount.fetch_add(1)+1>=g_cap) return; }
                 }});
-            ok(std::to_string(g_hits.size())+(g_truncated?" truncated":""));
+            ok(std::to_string(g_hits.size())+(g_truncated?" truncated":"")+(cancelled()?" cancelled":""));
         }
         else if (cmd=="text" && tok.size()>=4) {
             const std::string& cat=tok[1]; bool utf16 = tok[2]=="utf16";
@@ -429,20 +618,21 @@ int main() {
             std::vector<uint8_t> pat;
             for (char c: text) { pat.push_back((uint8_t)c); if(utf16) pat.push_back(0); }
             if (pat.empty()) { err("empty text"); endResp(); continue; }
-            g_type=T_BYTES; g_bytesLen=(int)pat.size(); g_hits.clear(); g_truncated=false; g_xor=false; scanStep(1,tok);
-            scanRegions(cat,false,pat.size(),[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+            g_type=T_BYTES; g_bytesLen=(int)pat.size(); g_hits.clear(); g_truncated=false; g_xor=false; g_hitsVersion++; scanStep(1,tok);
+            scanRegions(cat,false,pat.size(),[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                 for (size_t i=0;i+pat.size()<=total && i<mainLen;i++) {
                     if (memcmp(buf+i,pat.data(),pat.size())==0) {
-                        g_hits.push_back({base+i,0});
-                        if(g_hits.size()>=g_cap) return; }
+                        out.push_back({base+i,0});
+                        if(hitCount.fetch_add(1)+1>=g_cap) return; }
                 }});
-            ok(std::to_string(g_hits.size())+(g_truncated?" truncated":""));
+            ok(std::to_string(g_hits.size())+(g_truncated?" truncated":"")+(cancelled()?" cancelled":""));
         }
         else if (cmd=="refine" && tok.size()>=2) {
             const std::string& mode=tok[1];
             bool pok=true; uint64_t want=0;
             if (tok.size()>=3) want=parseRaw(g_type,tok[2],pok);
             if ((mode=="exact"||mode=="greater"||mode=="less"||mode=="fuzzy"||mode=="range") && !pok) { err("bad value"); endResp(); continue; }
+           
             std::vector<Hit> next; next.reserve(g_hits.size());
             int sz = g_type==T_BYTES ? std::max(1,g_bytesLen) : typeSize(g_type);
             // Window-cached reads: hits are ascending, so one 256KB read serves
@@ -450,7 +640,9 @@ int main() {
             const size_t kWin = 256u<<10;
             std::vector<uint8_t> win(kWin);
             uint64_t winStart = ~0ULL; size_t winLen = 0;
+            size_t refineIdx=0;
             for (auto& h : g_hits) {
+                if ((++refineIdx & 0x3FFF)==0 && cancelled()) break;
                 uint8_t buf[64]; if (sz>64) continue;
                 if (h.addr>=winStart && h.addr+sz<=winStart+winLen) {
                     memcpy(buf, win.data()+(h.addr-winStart), sz);
@@ -486,10 +678,16 @@ int main() {
                 }
                 if (keep) next.push_back({h.addr,cur,h.aux});
             }
-            g_hits.swap(next);
-            ok(std::to_string(g_hits.size()));
+            if (cancelled()) {
+                // Cancelled refine keeps the previous candidate set intact.
+                ok(std::to_string(g_hits.size())+" cancelled");
+            } else {
+                g_hits.swap(next); g_hitsVersion++;
+                ok(std::to_string(g_hits.size()));
+            }
         }
         else if (cmd=="count") ok(std::to_string(g_hits.size()));
+        else if (cmd=="alive") ok(targetAlive()?"1":"0");
         else if (cmd=="results" && tok.size()>=3) {
             size_t off=(size_t)atoll(tok[1].c_str()), lim=(size_t)atoll(tok[2].c_str());
             // Optional match=<value>: rows whose LIVE value still equals the
@@ -497,9 +695,11 @@ int main() {
             // (address unmapped since the scan) go last, and the header
             // reports "OK <total> <matching> <unreadable>". Without this,
             // transient hits that already changed bury the real target.
-            bool hasMatch=false; uint64_t matchRaw=0;
-            for (auto& t : tok) if (t.rfind("match=",0)==0 && g_type!=T_BYTES) {
-                bool pok; matchRaw=parseRaw(g_type,t.substr(6),pok); hasMatch=pok;
+            bool hasMatch=false; uint64_t matchRaw=0; bool fast=false;
+            for (auto& t : tok) {
+                if (t.rfind("match=",0)==0 && g_type!=T_BYTES) {
+                    bool pok; matchRaw=parseRaw(g_type,t.substr(6),pok); hasMatch=pok;
+                } else if (t=="fast=1") fast=true;
             }
             int sz = g_type==T_BYTES ? std::max(1,g_bytesLen) : typeSize(g_type);
             // Window-cached live reads (hits are ascending) so ordering
@@ -521,50 +721,117 @@ int main() {
                 }
                 return readMem(g_pid,h.addr,buf,sz);
             };
-            struct Row { size_t idx; int tier; std::string val; };
-            std::vector<Row> rows; rows.reserve(g_hits.size());
-            size_t matchCount=0, unreadable=0;
-            for (size_t i=0;i<g_hits.size();i++) {
-                const Hit& h=g_hits[i];
+            auto formatHit=[&](const Hit& h)->std::string{
+                // Direct small read: displayed rows are match-ordered, not
+                // ascending, so the 256KB window cache would thrash here.
                 uint8_t buf[64]={0};
-                if (!readHit(h,buf)) {
-                    unreadable++;
-                    rows.push_back({i,2,"unreadable"});
-                    continue;
-                }
-                std::string val;
-                bool isMatch=false;
-                if (g_type==T_BYTES) { char hx[3];
+                if (sz>64 || !readMem(g_pid,h.addr,buf,sz)) return "unreadable";
+                if (g_type==T_BYTES) { std::string val; char hx[3];
                     for(int j=0;j<sz;j++){snprintf(hx,sizeof hx,"%02x",buf[j]);val+=hx;}
-                } else {
-                    uint64_t plain = loadRaw(buf,g_type) ^ (g_xor ? h.aux : 0);
-                    val = formatRaw(g_type,plain);
-                    isMatch = hasMatch && plain==matchRaw;
+                    return val;
                 }
-                if (isMatch) matchCount++;
-                rows.push_back({i,isMatch?0:1,val});
+                uint64_t plain = loadRaw(buf,g_type) ^ (g_xor ? h.aux : 0);
+                return formatRaw(g_type,plain);
+            };
+            // fast=1 (the periodic live refresh): reuse the ordering and
+            // counts from the last full results call and re-read only the
+            // displayed window, instead of live-reading and re-sorting up
+            // to millions of hits every refresh tick.
+            bool cacheValid = g_cacheVersion==g_hitsVersion &&
+                              g_cacheHasMatch==hasMatch &&
+                              (!hasMatch || g_cacheMatchRaw==matchRaw) &&
+                              g_cacheOrder.size()==g_hits.size();
+            size_t matchCount, unreadable;
+            std::vector<size_t> order;
+            std::vector<std::string> windowVals;
+            if (fast && cacheValid) {
+                order=g_cacheOrder;
+                matchCount=g_cacheMatchCount; unreadable=g_cacheUnreadable;
+            } else {
+                struct Row { size_t idx; int tier; };
+                std::vector<Row> rows; rows.reserve(g_hits.size());
+                matchCount=0; unreadable=0;
+                for (size_t i=0;i<g_hits.size();i++) {
+                    const Hit& h=g_hits[i];
+                    uint8_t buf[64]={0};
+                    if (!readHit(h,buf)) {
+                        unreadable++;
+                        rows.push_back({i,2});
+                        continue;
+                    }
+                    bool isMatch=false;
+                    if (g_type!=T_BYTES && hasMatch) {
+                        uint64_t plain = loadRaw(buf,g_type) ^ (g_xor ? h.aux : 0);
+                        isMatch = plain==matchRaw;
+                    }
+                    if (isMatch) matchCount++;
+                    rows.push_back({i,isMatch?0:1});
+                }
+                std::stable_sort(rows.begin(),rows.end(),
+                    [](const Row& a,const Row& b){ return a.tier<b.tier; });
+                order.reserve(rows.size());
+                for (auto& r:rows) order.push_back(r.idx);
+                g_cacheVersion=g_hitsVersion; g_cacheHasMatch=hasMatch;
+                g_cacheMatchRaw=matchRaw; g_cacheOrder=order;
+                g_cacheMatchCount=matchCount; g_cacheUnreadable=unreadable;
             }
-            std::stable_sort(rows.begin(),rows.end(),
-                [](const Row& a,const Row& b){ return a.tier<b.tier; });
             auto maps=readMaps(g_pid);
             ok(std::to_string(g_hits.size()) + " " + std::to_string(matchCount) +
                " " + std::to_string(unreadable));
-            for (size_t n=off;n<rows.size() && n<off+lim;n++) {
-                const Hit& h=g_hits[rows[n].idx];
-                printf("%llx\t%s\t%s\t%llx\n",(unsigned long long)h.addr,rows[n].val.c_str(),
+            for (size_t n=off;n<order.size() && n<off+lim;n++) {
+                const Hit& h=g_hits[order[n]];
+                printf("%llx\t%s\t%s\t%llx\t%s\n",(unsigned long long)h.addr,
+                       formatHit(h).c_str(),
                        regionNameFor(h.addr,maps).c_str(),
-                       (unsigned long long)h.aux);
+                       (unsigned long long)h.aux,
+                       moduleRefFor(h.addr,maps).c_str());
             }
         }
         else if (cmd=="read" && tok.size()>=3) {
             Type t; if(!parseType(tok[2],t)){err("bad type");endResp();continue;}
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
             uint64_t addr=strtoull(tok[1].c_str(),nullptr,0);
             uint8_t buf[8];
             if (readMem(g_pid,addr,buf,typeSize(t))) ok(formatRaw(t,loadRaw(buf,t)));
             else err("read failed");
         }
+        else if (cmd=="dump" && tok.size()>=3) {
+            // Hex dump for the hex view: OK <addr> then 32 bytes per line.
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
+            uint64_t addr=strtoull(tok[1].c_str(),nullptr,0);
+            long want=atol(tok[2].c_str());
+            if (want<16) want=16; if (want>4096) want=4096;
+            std::vector<uint8_t> buf((size_t)want);
+            if (!readMem(g_pid,addr,buf.data(),buf.size())) { err("read failed"); endResp(); continue; }
+            char hdr[32]; snprintf(hdr,sizeof hdr,"%llx",(unsigned long long)addr);
+            ok(hdr);
+            for (long i=0;i<want;i+=32) {
+                std::string l; char hx[4];
+                for (long j=i;j<std::min(want,i+32);j++) {
+                    snprintf(hx,sizeof hx,"%02x",buf[(size_t)j]); l+=hx;
+                }
+                printf("%s\n",l.c_str());
+            }
+        }
+        else if (cmd=="modref" && tok.size()>=2) {
+            uint64_t addr=strtoull(tok[1].c_str(),nullptr,0);
+            std::string ref=moduleRefFor(addr,readMaps(g_pid));
+            ok(ref.empty()?"-":ref);
+        }
+        else if (cmd=="resolve" && tok.size()>=3) {
+            // resolve <fileOffsetHex> <path...>  (path may contain spaces)
+            uint64_t fileOff=strtoull(tok[1].c_str(),nullptr,0);
+            size_t p1=line.find(tok[1]);
+            std::string path=trim(line.substr(p1+tok[1].size()));
+            uint64_t addr=0;
+            if (resolveModuleRef(path,fileOff,addr)) {
+                char buf[32]; snprintf(buf,sizeof buf,"%llx",(unsigned long long)addr);
+                ok(buf);
+            } else err("module not mapped");
+        }
         else if (cmd=="write" && tok.size()>=4) {
             Type t; if(!parseType(tok[2],t)){err("bad type");endResp();continue;}
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
             uint64_t addr=strtoull(tok[1].c_str(),nullptr,0);
             bool pok; uint64_t raw=parseRaw(t,tok[3],pok);
             if(!pok){err("bad value");endResp();continue;}
@@ -574,17 +841,21 @@ int main() {
         }
         else if (cmd=="freeze" && tok.size()>=4) {
             Type t; if(!parseType(tok[2],t)){err("bad type");endResp();continue;}
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
             uint64_t addr=strtoull(tok[1].c_str(),nullptr,0);
             bool pok; uint64_t raw=parseRaw(t,tok[3],pok);
             if(!pok){err("bad value");endResp();continue;}
             if (tok.size()>=5) raw ^= strtoull(tok[4].c_str(),nullptr,0);
-            { std::lock_guard<std::mutex> lk(g_frozenMu); g_frozen[addr]={g_pid,t,raw}; }
+            { std::lock_guard<std::mutex> lk(g_frozenMu);
+              g_frozen[{g_pid,addr}]={t,raw,g_pidStart}; }
             writeMem(g_pid,addr,&raw,typeSize(t));
             ok("frozen");
         }
         else if (cmd=="unfreeze" && tok.size()>=2) {
             uint64_t addr=strtoull(tok[1].c_str(),nullptr,0);
-            std::lock_guard<std::mutex> lk(g_frozenMu); g_frozen.erase(addr);
+            std::lock_guard<std::mutex> lk(g_frozenMu);
+            for (auto it=g_frozen.begin();it!=g_frozen.end();)
+                it = it->first.second==addr ? g_frozen.erase(it) : std::next(it);
             ok("unfrozen");
         }
         else if (cmd=="freezeinterval" && tok.size()>=2) {
@@ -595,26 +866,127 @@ int main() {
         else if (cmd=="freezelist") {
             std::lock_guard<std::mutex> lk(g_frozenMu);
             ok(std::to_string(g_frozen.size()));
-            for (auto&kv:g_frozen) printf("%llx\t%d\n",(unsigned long long)kv.first,kv.second.pid);
+            for (auto&kv:g_frozen)
+                printf("%llx\t%d\t%s\n",(unsigned long long)kv.first.second,
+                       kv.first.first,typeName(kv.second.type));
         }
         else if (cmd=="pointer" && tok.size()>=3) {
             uint64_t target=strtoull(tok[1].c_str(),nullptr,0);
             const std::string& cat=tok[2];
             std::vector<Hit> saved=g_hits; g_hits.clear(); g_truncated=false;
-            scanRegions(cat,true,8,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen){
+            size_t savedCap=g_cap; g_cap=100000;
+            scanRegions(cat,true,8,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                 for (size_t i=0;i+8<=total && i<mainLen;i+=8) {
                     uint64_t v; memcpy(&v,buf+i,8);
                     if (v<=target && target-v<=0x1000) {
-                        g_hits.push_back({base+i,target-v});
-                        if(g_hits.size()>=100000) return;
+                        out.push_back({base+i,target-v});
+                        if(hitCount.fetch_add(1)+1>=g_cap) return;
                     }
                 }});
-            ok(std::to_string(g_hits.size()));
+            g_cap=savedCap;
+            ok(std::to_string(g_hits.size())+(cancelled()?" cancelled":""));
             auto maps=readMaps(g_pid);
             for (size_t i=0;i<g_hits.size() && i<500;i++)
-                printf("%llx\t+%llx\t%s\n",(unsigned long long)g_hits[i].addr,
-                    (unsigned long long)g_hits[i].raw,regionNameFor(g_hits[i].addr,maps).c_str());
-            g_hits=saved;
+                printf("%llx\t+%llx\t%s\t%s\n",(unsigned long long)g_hits[i].addr,
+                    (unsigned long long)g_hits[i].raw,
+                    regionNameFor(g_hits[i].addr,maps).c_str(),
+                    moduleRefFor(g_hits[i].addr,maps).c_str());
+            g_hits=saved; g_hitsVersion++;
+        }
+        else if (cmd=="ptrchain" && tok.size()>=4) {
+            // Multi-level pointer scan: ptrchain 0xADDR <cat> <depth 2..4> [maxOffHex]
+            // Reverse BFS: each level scans for slots pointing within maxOff
+            // below any node of the previous level. Output rows:
+            // addr \t off1,off2,... \t region \t moduleRef
+            // where walking moduleRef -> +off1 -> deref -> +off2 ... lands
+            // on the target. Module-backed chains sort first (they survive
+            // ASLR); heap-only chains follow.
+            uint64_t target=strtoull(tok[1].c_str(),nullptr,0);
+            const std::string& cat=tok[2];
+            int depth=atoi(tok[3].c_str()); if(depth<2)depth=2; if(depth>4)depth=4;
+            uint64_t maxOff=tok.size()>=5?strtoull(tok[4].c_str(),nullptr,0):0x1000;
+            struct Node{uint64_t addr; std::vector<uint64_t> offs;};
+            std::vector<Node> level{{target,{}}};
+            std::vector<Hit> saved=g_hits;
+            size_t savedCap=g_cap;
+            for(int d=0;d<depth && !level.empty() && !cancelled();d++){
+                std::vector<uint64_t> targets;
+                for(auto&n:level) targets.push_back(n.addr);
+                std::sort(targets.begin(),targets.end());
+                g_hits.clear(); g_truncated=false; g_cap=200000;
+                scanRegions(cat,true,8,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
+                    for(size_t i=0;i+8<=total && i<mainLen;i+=8){
+                        uint64_t v; memcpy(&v,buf+i,8);
+                        auto it=std::lower_bound(targets.begin(),targets.end(),v);
+                        if(it!=targets.end() && *it-v<=maxOff){
+                            out.push_back({base+i,*it-v,(uint64_t)(it-targets.begin())});
+                            if(hitCount.fetch_add(1)+1>=g_cap) return;
+                        }
+                    }});
+                // Map target addr -> its chain (first wins).
+                std::map<uint64_t,std::vector<uint64_t>> chainOf;
+                for(auto&n:level) if(!chainOf.count(n.addr)) chainOf[n.addr]=n.offs;
+                std::vector<Node> next;
+                std::map<uint64_t,bool> seen;
+                for(auto&h:g_hits){
+                    if(seen[h.addr]) continue; seen[h.addr]=true;
+                    uint64_t taddr=targets[(size_t)h.aux];
+                    Node nd; nd.addr=h.addr; nd.offs.push_back(h.raw);
+                    auto& rest=chainOf[taddr];
+                    nd.offs.insert(nd.offs.end(),rest.begin(),rest.end());
+                    next.push_back(nd);
+                    if(next.size()>=20000) break;
+                }
+                level=next;
+            }
+            g_cap=savedCap; g_hits=saved; g_hitsVersion++;
+            auto maps=readMaps(g_pid);
+            std::stable_sort(level.begin(),level.end(),[&](const Node&a,const Node&b){
+                bool am=!moduleRefFor(a.addr,maps).empty();
+                bool bm=!moduleRefFor(b.addr,maps).empty();
+                return am>bm;
+            });
+            ok(std::to_string(level.size())+(cancelled()?" cancelled":""));
+            for(size_t i=0;i<level.size() && i<500;i++){
+                std::string offs;
+                for(size_t j=0;j<level[i].offs.size();j++){
+                    if(j) offs+=",";
+                    char b[24]; snprintf(b,sizeof b,"%llx",(unsigned long long)level[i].offs[j]); offs+=b;
+                }
+                printf("%llx\t%s\t%s\t%s\n",(unsigned long long)level[i].addr,
+                    offs.c_str(),regionNameFor(level[i].addr,maps).c_str(),
+                    moduleRefFor(level[i].addr,maps).c_str());
+            }
+        }
+        else if ((cmd=="writeall"||cmd=="freezeall") && tok.size()>=3) {
+            // Batch write/freeze every current hit (XOR keys honored).
+            Type t; if(!parseType(tok[1],t)){err("bad type");endResp();continue;}
+            if(!targetAlive()){err("target process changed — reattach");endResp();continue;}
+            // Freezing is a per-address loop in the helper: freezing a
+            // million-hit result set would hammer the target and lock
+            // the freeze thread. Refine first.
+            if(cmd=="freezeall" && g_hits.size()>10000){
+                err("too many results to freeze ("+std::to_string(g_hits.size())+
+                    ", max 10000) — refine first");
+                endResp();continue;
+            }
+            bool pok; uint64_t plain=parseRaw(t,tok[2],pok);
+            if(!pok){err("bad value");endResp();continue;}
+            int sz=typeSize(t); size_t done=0;
+            for(auto&h:g_hits){
+                uint64_t raw=plain^(g_xor?h.aux:0);
+                uint8_t buf[8]; memcpy(buf,&raw,8);
+                if(cmd=="freezeall"){
+                    uint8_t probe[8];
+                    if(readMem(g_pid,h.addr,probe,sz)){
+                        std::lock_guard<std::mutex> lk(g_frozenMu);
+                        g_frozen[{g_pid,h.addr}]={t,raw,g_pidStart};
+                        done++;
+                    }
+                } else if(writeMem(g_pid,h.addr,buf,sz)) done++;
+                if((done&0x3FFF)==0 && cancelled()) break;
+            }
+            ok(std::to_string(done));
         }
         else err("unknown command");
         endResp();

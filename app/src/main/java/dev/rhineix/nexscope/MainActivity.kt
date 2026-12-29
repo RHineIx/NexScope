@@ -15,10 +15,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,8 +33,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,7 +51,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import io.github.suqi8.coui.kmp.basic.Card
@@ -47,20 +64,33 @@ import io.github.suqi8.coui.kmp.basic.CardListGroup
 import io.github.suqi8.coui.kmp.basic.FloatingNavigationBar
 import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarDefaults
 import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarItem
-import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarScrim
+import io.github.suqi8.coui.kmp.basic.COUIScrollBehavior
 import io.github.suqi8.coui.kmp.basic.Icon
+import io.github.suqi8.coui.kmp.basic.IconButton
 import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.Text
 import io.github.suqi8.coui.kmp.basic.TopAppBar
+import io.github.suqi8.coui.kmp.basic.rememberTopAppBarState
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Backup
 import io.github.suqi8.coui.kmp.icon.extended.Close
 import io.github.suqi8.coui.kmp.icon.extended.Home
+import io.github.suqi8.coui.kmp.icon.extended.Info
+import io.github.suqi8.coui.kmp.icon.extended.Ok
+import io.github.suqi8.coui.kmp.icon.extended.Search
+import io.github.suqi8.coui.kmp.icon.extended.SearchDevice
 import io.github.suqi8.coui.kmp.icon.extended.Layers
 import io.github.suqi8.coui.kmp.icon.extended.Lock
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.Settings
 import io.github.suqi8.coui.kmp.icon.extended.Theme
+import io.github.suqi8.coui.kmp.icon.extended.GridView
+import io.github.suqi8.coui.kmp.icon.extended.Edit
+import io.github.suqi8.coui.kmp.icon.extended.ListView
+import io.github.suqi8.coui.kmp.icon.extended.Sort
+import io.github.suqi8.coui.kmp.icon.extended.Location
+import io.github.suqi8.coui.kmp.icon.extended.Hide
+import io.github.suqi8.coui.kmp.icon.extended.ThemeFill
 import io.github.suqi8.coui.kmp.icon.extended.Timer
 import io.github.suqi8.coui.kmp.icon.extended.Tune
 import io.github.suqi8.coui.kmp.preference.ArrowPreference
@@ -68,6 +98,16 @@ import io.github.suqi8.coui.kmp.preference.OverlayDropdownPreference
 import io.github.suqi8.coui.kmp.preference.PreferenceCategory
 import io.github.suqi8.coui.kmp.preference.SliderPreference
 import io.github.suqi8.coui.kmp.preference.SwitchPreference
+import io.github.suqi8.coui.kmp.blur.LayerBackdrop
+import io.github.suqi8.coui.kmp.blur.TopAppBarGlow
+import io.github.suqi8.coui.kmp.blur.ViewBlurStyle
+import io.github.suqi8.coui.kmp.blur.couiViewBlur
+import io.github.suqi8.coui.kmp.blur.isRuntimeShaderSupported
+import io.github.suqi8.coui.kmp.blur.layerBackdrop
+import io.github.suqi8.coui.kmp.blur.rememberLayerBackdrop
+import io.github.suqi8.coui.kmp.effect.LocalMaterialBackdrop
+import io.github.suqi8.coui.kmp.effect.MaterialBackdropProvider
+import io.github.suqi8.coui.kmp.effect.MaterialBackdropSpec
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import kotlinx.coroutines.delay
 import java.io.File
@@ -84,7 +124,7 @@ class MainActivity : ComponentActivity() {
         Session.loadSaved(prefs)
         val actions = Actions(this)
         setContent {
-            val controller = remember(prefs.themeMode, prefs.accent) { prefs.themeController() }
+            val controller = remember(prefs.themeMode, prefs.accent, prefs.paletteStyle, prefs.colorSpec, prefs.darkStyle) { prefs.themeController() }
             COUITheme(controller = controller) {
                 App(actions, prefs, ::startOverlay, ::stopOverlay)
             }
@@ -122,16 +162,110 @@ private val tabs = listOf(
     "Settings" to COUIIcons.Settings,
 )
 
+/**
+ * Bridges the coui-blur page backdrop to COUI's material backdrop, so the
+ * floating navigation bar blurs the content behind it (COUI 17 glass)
+ * instead of sitting on an opaque/black band.
+ */
+@Composable
+private fun rememberGlassBackdropProvider(backdrop: LayerBackdrop?): MaterialBackdropProvider? {
+    val active = backdrop != null && isRuntimeShaderSupported()
+    return remember(backdrop, active) {
+        if (active && backdrop != null) {
+            object : MaterialBackdropProvider {
+                override fun materialBackdrop(spec: MaterialBackdropSpec, shape: androidx.compose.ui.graphics.Shape): Modifier =
+                    Modifier.couiViewBlur(backdrop = backdrop, style = spec.toViewBlurStyle(), shape = shape)
+
+                override fun animatedMaterialBackdrop(
+                    spec: () -> MaterialBackdropSpec,
+                    shape: androidx.compose.ui.graphics.Shape,
+                ): Modifier =
+                    Modifier.couiViewBlur(backdrop = backdrop, style = { spec().toViewBlurStyle() }, shape = shape)
+            }
+        } else {
+            null
+        }
+    }
+}
+
+private fun MaterialBackdropSpec.toViewBlurStyle(): ViewBlurStyle = ViewBlurStyle(
+    blurRadiusPx = blurRadiusPx,
+    layer1 = layer1,
+    mode1 = mode1,
+    layer2 = layer2,
+    mode2 = mode2,
+)
+
 @Composable
 private fun App(actions: Actions, prefs: Prefs, startOverlay: () -> Unit, stopOverlay: () -> Unit) {
     var tab by remember { mutableStateOf(0) }
+    // COUI 17 glass: the page is recorded into a LayerBackdrop; the top bar
+    // is transparent and its glow blurs content scrolling under it, and the
+    // floating navigation bar blurs content behind it. No black bands.
+    val colors = COUITheme.colorScheme
+    val backdrop = if (isRuntimeShaderSupported()) {
+        rememberLayerBackdrop(backgroundColor = colors.backgroundWithCard)
+    } else {
+        null
+    }
+    val glassProvider = rememberGlassBackdropProvider(backdrop)
+    val topBarState = rememberTopAppBarState()
+    val scrollBehavior = COUIScrollBehavior(topBarState)
     Scaffold(
+        containerColor = colors.backgroundWithCard,
         topBar = {
-            TopAppBar(title = "NexScope", subtitle = "")
+            TopAppBar(
+                title = if (tab == 0) "NexScope" else "Settings",
+                subtitle = if (tab == 0) {
+                    if (Session.connected) "Root helper connected"
+                    else "Root helper not connected"
+                } else "Appearance · Panel · Engine",
+                color = if (backdrop != null) Color.Transparent else colors.backgroundWithCard,
+                scrollBehavior = scrollBehavior,
+                glow = if (backdrop != null) {
+                    {
+                        TopAppBarGlow(
+                            backdrop = backdrop,
+                            scrollOffsetPx = { scrollBehavior.state.glowScrollOffsetPx },
+                            isDark = colors.isDark,
+                            baseColor = colors.backgroundWithCard,
+                            enabled = true,
+                        )
+                    }
+                } else {
+                    null
+                },
+                navigationIcon = {
+                    Box(
+                        Modifier.size(38.dp).clip(CircleShape)
+                            .background(Color(0xFF081426))
+                            .border(1.dp, Color(0xFF2EA6FF).copy(alpha = 0.5f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painterResource(R.drawable.ic_nexscope_mark),
+                            contentDescription = null,
+                            modifier = Modifier.size(23.dp),
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { actions.connect() },
+                        minWidth = 40.dp, minHeight = 40.dp,
+                    ) {
+                        Icon(
+                            COUIIcons.Refresh, contentDescription = "Reconnect root helper",
+                            tint = colors.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                },
+            )
         },
         bottomBar = {
-            Box {
-                FloatingNavigationBarScrim()
+            // Floating glass navigation bar — no scrim/black band behind it.
+            CompositionLocalProvider(LocalMaterialBackdrop provides glassProvider) {
                 FloatingNavigationBar {
                     tabs.forEachIndexed { i, (label, icon) ->
                         FloatingNavigationBarItem(
@@ -140,7 +274,7 @@ private fun App(actions: Actions, prefs: Prefs, startOverlay: () -> Unit, stopOv
                             icon = icon,
                             label = label,
                             colors = FloatingNavigationBarDefaults.itemColors(
-                                selectedColor = COUITheme.colorScheme.primary,
+                                selectedColor = colors.primary,
                             ),
                         )
                     }
@@ -148,11 +282,28 @@ private fun App(actions: Actions, prefs: Prefs, startOverlay: () -> Unit, stopOv
             }
         },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            if (tab == 0) {
-                HomeScreen(actions, startOverlay, stopOverlay) { tab = 1 }
-            } else {
-                SettingsScreen(actions, prefs)
+        Box(
+            Modifier.fillMaxSize()
+                .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+        ) {
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    val dir = if (targetState > initialState) 1 else -1
+                    (fadeIn() + slideInHorizontally { it / 8 * dir }) togetherWith
+                        (fadeOut() + slideOutHorizontally { -it / 8 * dir })
+                },
+                label = "tab",
+            ) { current ->
+                // Content scrolls under the glass bars; the scaffold padding
+                // becomes scroll content padding so nothing starts clipped.
+                val topPad = padding.calculateTopPadding() + 12.dp
+                if (current == 0) {
+                    HomeScreen(actions, startOverlay, stopOverlay, topPad) { tab = 1 }
+                } else {
+                    SettingsScreen(actions, prefs, topPad)
+                }
             }
         }
     }
@@ -162,6 +313,7 @@ private fun App(actions: Actions, prefs: Prefs, startOverlay: () -> Unit, stopOv
 private fun HomeScreen(
     actions: Actions,
     startOverlay: () -> Unit, stopOverlay: () -> Unit,
+    topPad: androidx.compose.ui.unit.Dp,
     openSettings: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -177,76 +329,105 @@ private fun HomeScreen(
     }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp),
     ) {
-        // Header: mark + name + version.
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(52.dp).clip(CircleShape)
-                    .background(COUITheme.colorScheme.primary),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    painterResource(R.drawable.ic_nexscope_mark),
-                    contentDescription = null,
-                    modifier = Modifier.size(32.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "NexScope",
-                    style = COUITheme.textStyles.bodyL,
-                    color = COUITheme.colorScheme.labelPrimary,
-                )
-                Text(
-                    "Version ${appVersion(ctx)} · rooted memory editor",
-                    style = COUITheme.textStyles.bodyS,
-                    color = COUITheme.colorScheme.labelSecondary,
-                )
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-
-        // Root status.
-        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
-            IconLabel(COUIIcons.Lock, "Root")
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(8.dp).clip(CircleShape).background(
-                        if (Session.connected) COUITheme.colorScheme.primary
-                        else COUITheme.colorScheme.labelSecondary
+        Spacer(Modifier.height(topPad))
+        // Hero: identity card in the app icon's own colors (dark navy +
+        // chip blue), independent of the Monet theme.
+        Box(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xFF081426), Color(0xFF0A3D91), Color(0xFF0B84FF))
                     )
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (Session.connected) "Root helper connected"
-                    else "Root helper not connected — grant root if asked",
-                    style = COUITheme.textStyles.bodyM,
-                    color = COUITheme.colorScheme.labelPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-                NexTextButton(text = "Reconnect", small = true,
-                    onClick = { actions.connect() })
+                .padding(18.dp),
+        ) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(56.dp).clip(CircleShape)
+                            .background(Color(0xFF050B18))
+                            .border(1.5.dp, Color(0xFF2EA6FF).copy(alpha = 0.55f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painterResource(R.drawable.ic_nexscope_mark),
+                            contentDescription = null,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "NexScope",
+                            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                        )
+                        Text(
+                            "Rooted memory editor · v${appVersion(ctx)}",
+                            style = COUITheme.textStyles.bodyS,
+                            color = Color.White.copy(alpha = 0.85f),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.22f))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            if (Session.connected) COUIIcons.Ok else COUIIcons.Info,
+                            contentDescription = null, tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            if (Session.connected) "Root connected" else "Root not connected",
+                            style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    NexTextButton(text = "Reconnect", small = true,
+                        onClick = { actions.connect() })
+                }
             }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        // Root details.
+        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+            IconLabel(COUIIcons.Lock, "Root")
+            Spacer(Modifier.height(10.dp))
             InfoRow("Helper uid", if (Session.rootUid >= 0) "${Session.rootUid}" else "—")
             InfoRow("SELinux", Session.sysSelinux ?: selinuxMode())
             InfoRow("Root manager", Session.sysRootManager ?: rootManager(ctx) ?: "Not detected")
+            if (!Session.connected) {
+                Text(
+                    "Grant root when asked, then tap Reconnect.",
+                    style = COUITheme.textStyles.bodyS,
+                    color = COUITheme.colorScheme.labelSecondary,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
         // Overlay launch.
-        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
+        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
             IconLabel(COUIIcons.Layers, "Floating overlay")
             Text(
                 "Bubble + search panel over your game. Select the process, search, " +
                     "refine, write and freeze from inside the panel.",
                 style = COUITheme.textStyles.bodyS,
                 color = COUITheme.colorScheme.labelSecondary,
-                modifier = Modifier.padding(top = 6.dp),
+                modifier = Modifier.padding(top = 8.dp),
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             InfoRow(
                 "Display over other apps",
                 if (canOverlay) "Allowed" else "Not allowed yet",
@@ -256,7 +437,9 @@ private fun HomeScreen(
                 if (Session.pid >= 0) "${Session.procName} · pid ${Session.pid}"
                 else "None — pick it in the panel",
             )
-            Spacer(Modifier.height(10.dp))
+            InfoRow("Saved entries", "${Session.saved.size}")
+            InfoRow("Frozen values", "${Session.frozen.size}")
+            Spacer(Modifier.height(12.dp))
             if (Session.overlayRunning) {
                 NexButton(
                     onClick = stopOverlay, modifier = Modifier.fillMaxWidth(),
@@ -272,23 +455,34 @@ private fun HomeScreen(
                 )
             }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
-        // Phone info — detected values only.
-        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
-            IconLabel(COUIIcons.Tune, "Phone")
+        // Phone info — detected values only, as tiles.
+        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+            IconLabel(COUIIcons.SearchDevice, "Phone")
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                InfoTile("Model", "${Build.MANUFACTURER} ${Build.MODEL}", Modifier.weight(1f))
+                InfoTile("Android", "${Build.VERSION.RELEASE} · SDK ${Build.VERSION.SDK_INT}", Modifier.weight(1f))
+            }
             Spacer(Modifier.height(8.dp))
-            InfoRow("Model", "${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
-            InfoRow("Android", "${Build.VERSION.RELEASE} · SDK ${Build.VERSION.SDK_INT}")
-            InfoRow("Kernel", System.getProperty("os.version") ?: "—")
-            InfoRow("ABI", Build.SUPPORTED_ABIS.firstOrNull() ?: "—")
-            InfoRow("Page size", pageSize())
-            InfoRow(
-                "RAM",
-                "${formatBytes(mem.availMem)} free of ${formatBytes(mem.totalMem)}",
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                InfoTile("ABI", Build.SUPPORTED_ABIS.firstOrNull() ?: "—", Modifier.weight(1f))
+                InfoTile("Page size", pageSize(), Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                InfoTile(
+                    "RAM free",
+                    "${formatBytes(mem.availMem)} of ${formatBytes(mem.totalMem)}",
+                    Modifier.weight(1f),
+                )
+                InfoTile("Device", Build.DEVICE, Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(8.dp))
+            InfoTile("Kernel", System.getProperty("os.version") ?: "—", Modifier.fillMaxWidth())
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
         NexButton(
             onClick = openSettings,
@@ -296,6 +490,29 @@ private fun HomeScreen(
             text = "Settings", icon = COUIIcons.Settings,
         )
         Spacer(Modifier.height(110.dp))
+    }
+}
+
+@Composable
+private fun InfoTile(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier.clip(RoundedCornerShape(16.dp))
+            .background(COUITheme.colorScheme.container12)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            label,
+            style = COUITheme.textStyles.bodyXS,
+            color = COUITheme.colorScheme.labelSecondary,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            value,
+            style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.SemiBold),
+            color = COUITheme.colorScheme.labelPrimary,
+            maxLines = 1,
+        )
     }
 }
 
@@ -368,12 +585,129 @@ private fun formatBytes(bytes: Long): String {
     return if (gb >= 1) "%.1f GB".format(gb) else "${bytes / (1024 * 1024)} MB"
 }
 
+/** Consistent tinted icon container for preference rows. */
 @Composable
-private fun SettingsScreen(actions: Actions, prefs: Prefs) {
+private fun PrefIcon(icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    Box(
+        Modifier.size(34.dp).clip(RoundedCornerShape(11.dp))
+            .background(COUITheme.colorScheme.primary.copy(alpha = 0.13f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            icon, contentDescription = null,
+            tint = COUITheme.colorScheme.primary, modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/** Monet seed picker: COUI Blue (Monet off) plus seed swatches. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AccentSwatches(prefs: Prefs) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PrefIcon(COUIIcons.ThemeFill)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text(
+                    "Monet seed color",
+                    style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                    color = COUITheme.colorScheme.labelPrimary,
+                )
+                Text(
+                    if (prefs.accent == 0) "COUI Blue · Monet off"
+                    else Prefs.accentNames.getOrElse(prefs.accent) { "Monet" },
+                    style = COUITheme.textStyles.bodyS,
+                    color = COUITheme.colorScheme.labelSecondary,
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Prefs.accentSeeds.forEachIndexed { i, seed ->
+                val color = seed ?: Color(0xFF0080FF)
+                val selected = prefs.accent == i
+                Box(
+                    Modifier.size(38.dp).clip(CircleShape)
+                        .background(
+                            Brush.linearGradient(
+                                listOf(color, color.copy(alpha = 0.65f))
+                            )
+                        )
+                        .then(
+                            if (selected) Modifier.border(2.5.dp, COUITheme.colorScheme.labelPrimary, CircleShape)
+                            else Modifier.border(1.dp, COUITheme.colorScheme.divider, CircleShape)
+                        )
+                        .clickable { prefs.updateAccent(i) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) {
+                        Icon(
+                            COUIIcons.Ok, contentDescription = Prefs.accentNames[i],
+                            tint = Color.White, modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One-tap panel/bubble appearance presets. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PanelPresets(prefs: Prefs) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text(
+            "Presets",
+            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+            color = COUITheme.colorScheme.labelPrimary,
+        )
+        Text(
+            "Apply a panel and bubble look in one tap",
+            style = COUITheme.textStyles.bodyS,
+            color = COUITheme.colorScheme.labelSecondary,
+            modifier = Modifier.padding(top = 2.dp, bottom = 10.dp),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            NexChip(selected = false, label = "Balanced") { prefs.resetPanelCustomization() }
+            NexChip(selected = false, label = "Compact") {
+                prefs.updatePanelWidth(320); prefs.updatePanelHeightPct(78)
+                prefs.updateCornerRadius(20); prefs.updateBubbleSize(46)
+                prefs.updatePanelOpacity(0.97f)
+            }
+            NexChip(selected = false, label = "Large") {
+                prefs.updatePanelWidth(420); prefs.updatePanelHeightPct(100)
+                prefs.updateCornerRadius(28); prefs.updateBubbleSize(64)
+                prefs.updatePanelOpacity(1f)
+            }
+            NexChip(selected = false, label = "Glass") {
+                prefs.updatePanelOpacity(0.78f); prefs.updateBubbleOpacity(0.8f)
+                prefs.updateCornerRadius(32); prefs.updatePanelBorder(true)
+            }
+            NexChip(selected = false, label = "Minimal") {
+                prefs.updateShowDragHandle(false); prefs.updatePanelBorder(false)
+                prefs.updateBubbleBadge(false); prefs.updateBubbleShape(1)
+                prefs.updateCornerRadius(16)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.compose.ui.unit.Dp) {
+    val ctx = LocalContext.current
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp),
     ) {
+        Spacer(Modifier.height(topPad))
         PreferenceCategory(title = "Appearance")
         Card(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
             CardListGroup {
@@ -382,19 +716,75 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         items = listOf("System", "Light", "Dark"),
                         selectedIndex = prefs.themeMode,
                         title = "Theme",
-                        summary = "Applies to the app and the floating panel",
-                        startAction = { Icon(COUIIcons.Theme, contentDescription = null) },
+                        summary = "App and floating panel",
+                        startAction = { PrefIcon(COUIIcons.Theme) },
                         onSelectedIndexChange = { prefs.updateThemeMode(it) },
                     )
                 }
                 item {
                     OverlayDropdownPreference(
-                        items = Prefs.accentNames,
-                        selectedIndex = prefs.accent,
-                        title = "Accent color",
-                        summary = "COUI Blue or a Monet seed color",
-                        startAction = { Icon(COUIIcons.Tune, contentDescription = null) },
-                        onSelectedIndexChange = { prefs.updateAccent(it) },
+                        items = Prefs.darkStyleNames,
+                        selectedIndex = prefs.darkStyle,
+                        title = "Dark style",
+                        summary = "Background lift from black",
+                        startAction = { PrefIcon(COUIIcons.Hide) },
+                        onSelectedIndexChange = { prefs.updateDarkStyle(it) },
+                    )
+                }
+                item { AccentSwatches(prefs) }
+                item {
+                    OverlayDropdownPreference(
+                        items = Prefs.paletteNames,
+                        selectedIndex = prefs.paletteStyle,
+                        title = "Monet palette style",
+                        summary = "How the seed expands into a scheme",
+                        startAction = { PrefIcon(COUIIcons.Layers) },
+                        onSelectedIndexChange = { prefs.updatePaletteStyle(it) },
+                    )
+                }
+                item {
+                    OverlayDropdownPreference(
+                        items = listOf("2021", "2025"),
+                        selectedIndex = prefs.colorSpec,
+                        title = "Monet color spec",
+                        summary = "2025 where the style supports it",
+                        startAction = { PrefIcon(COUIIcons.Info) },
+                        onSelectedIndexChange = { prefs.updateColorSpec(it) },
+                    )
+                }
+            }
+        }
+        PreferenceCategory(title = "Floating panel")
+        Card(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+            CardListGroup {
+                item { PanelPresets(prefs) }
+                item {
+                    SliderPreference(
+                        value = prefs.panelOpacity,
+                        onValueChange = { prefs.updatePanelOpacity(it) },
+                        title = "Panel opacity",
+                        valueText = "${(prefs.panelOpacity * 100).toInt()}%",
+                        valueRange = 0.6f..1f, steps = 39,
+                    )
+                }
+                item {
+                    SliderPreference(
+                        value = prefs.panelWidth.toFloat(),
+                        onValueChange = { prefs.updatePanelWidth(it.toInt()) },
+                        title = "Panel width",
+                        summary = "All tabs; drag the panel anywhere",
+                        valueText = "${prefs.panelWidth} dp",
+                        valueRange = 300f..440f, steps = 27,
+                    )
+                }
+                item {
+                    SliderPreference(
+                        value = prefs.panelHeightPct.toFloat(),
+                        onValueChange = { prefs.updatePanelHeightPct(it.toInt()) },
+                        title = "Panel height",
+                        summary = "Max height when results are shown",
+                        valueText = "${prefs.panelHeightPct}%",
+                        valueRange = 55f..100f, steps = 44,
                     )
                 }
                 item {
@@ -406,29 +796,27 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         valueRange = 8f..40f, steps = 31,
                     )
                 }
+                item {
+                    SwitchPreference(
+                        checked = prefs.panelBorder,
+                        onCheckedChange = { prefs.updatePanelBorder(it) },
+                        title = "Accent border",
+                        summary = "Thin accent outline around the panel",
+                    )
+                }
+                item {
+                    SwitchPreference(
+                        checked = prefs.showDragHandle,
+                        onCheckedChange = { prefs.updateShowDragHandle(it) },
+                        title = "Drag handle",
+                        summary = "Pill at the top of the panel",
+                    )
+                }
             }
         }
-        PreferenceCategory(title = "Floating panel")
+        PreferenceCategory(title = "Bubble")
         Card(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
             CardListGroup {
-                item {
-                    SliderPreference(
-                        value = prefs.panelOpacity,
-                        onValueChange = { prefs.updatePanelOpacity(it) },
-                        title = "Panel opacity",
-                        valueText = "${(prefs.panelOpacity * 100).toInt()}%",
-                        valueRange = 0.8f..1f, steps = 19,
-                    )
-                }
-                item {
-                    SliderPreference(
-                        value = prefs.panelWidth.toFloat(),
-                        onValueChange = { prefs.updatePanelWidth(it.toInt()) },
-                        title = "Panel width",
-                        valueText = "${prefs.panelWidth} dp",
-                        valueRange = 300f..440f, steps = 27,
-                    )
-                }
                 item {
                     SliderPreference(
                         value = prefs.bubbleSize.toFloat(),
@@ -447,6 +835,70 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         valueRange = 0.4f..1f, steps = 59,
                     )
                 }
+                item {
+                    OverlayDropdownPreference(
+                        items = Prefs.bubbleShapeNames,
+                        selectedIndex = prefs.bubbleShape,
+                        title = "Bubble shape",
+                        startAction = { PrefIcon(COUIIcons.GridView) },
+                        onSelectedIndexChange = { prefs.updateBubbleShape(it) },
+                    )
+                }
+                item {
+                    SwitchPreference(
+                        checked = prefs.bubbleBadge,
+                        onCheckedChange = { prefs.updateBubbleBadge(it) },
+                        title = "Status badge",
+                        summary = "Dot on the bubble: attached, frozen count",
+                    )
+                }
+                item {
+                    SwitchPreference(
+                        checked = prefs.bubbleSnap,
+                        onCheckedChange = { prefs.updateBubbleSnap(it) },
+                        title = "Snap to edge",
+                        summary = "Bubble sticks to the nearest screen edge after dragging",
+                    )
+                }
+            }
+        }
+        PreferenceCategory(title = "Panel behavior")
+        Card(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+            CardListGroup {
+                item {
+                    OverlayDropdownPreference(
+                        items = Prefs.startTabNames,
+                        selectedIndex = prefs.startTab,
+                        title = "Start tab",
+                        summary = "Tab shown when the panel opens",
+                        startAction = { PrefIcon(COUIIcons.ListView) },
+                        onSelectedIndexChange = { prefs.updateStartTab(it) },
+                    )
+                }
+                item {
+                    SwitchPreference(
+                        checked = prefs.rememberTab,
+                        onCheckedChange = { prefs.updateRememberTab(it) },
+                        title = "Remember last tab",
+                        summary = "Reopen on the tab you left, instead of the start tab",
+                    )
+                }
+                item {
+                    SwitchPreference(
+                        checked = prefs.closeOnAttach,
+                        onCheckedChange = { prefs.updateCloseOnAttach(it) },
+                        title = "Close panel on attach",
+                        summary = "Collapse to the bubble after picking a process",
+                    )
+                }
+                item {
+                    ArrowPreference(
+                        title = "Reset panel customization",
+                        summary = "Panel and bubble appearance back to defaults",
+                        startAction = { PrefIcon(COUIIcons.Refresh) },
+                        onClick = { prefs.resetPanelCustomization() },
+                    )
+                }
             }
         }
         PreferenceCategory(title = "Search defaults")
@@ -458,6 +910,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         selectedIndex = Session.types.indexOf(prefs.defaultType).coerceAtLeast(0),
                         title = "Default type",
                         summary = "f32 for health/HP in most games",
+                        startAction = { PrefIcon(COUIIcons.Edit) },
                         onSelectedIndexChange = { prefs.updateDefaultType(Session.types[it]) },
                     )
                 }
@@ -466,7 +919,8 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         items = Session.regions,
                         selectedIndex = Session.regions.indexOf(prefs.defaultRegion).coerceAtLeast(0),
                         title = "Default region",
-                        summary = "game = where game values live, all = every writable region",
+                        summary = "game = where game values live",
+                        startAction = { PrefIcon(COUIIcons.Location) },
                         onSelectedIndexChange = { prefs.updateDefaultRegion(Session.regions[it]) },
                     )
                 }
@@ -475,7 +929,8 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         items = listOf("Type size", "1 byte", "2 bytes", "4 bytes", "8 bytes"),
                         selectedIndex = listOf(0, 1, 2, 4, 8).indexOf(prefs.align).coerceAtLeast(0),
                         title = "Search alignment",
-                        summary = "Smaller alignment finds unaligned values, slower",
+                        summary = "Smaller finds unaligned values, slower",
+                        startAction = { PrefIcon(COUIIcons.Sort) },
                         onSelectedIndexChange = { prefs.updateAlign(listOf(0, 1, 2, 4, 8)[it]) },
                     )
                 }
@@ -485,7 +940,8 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         selectedIndex = listOf(100000, 500000, 1000000, 4000000)
                             .indexOf(prefs.cap).coerceAtLeast(0),
                         title = "Max results",
-                        summary = "Unknown/XOR-auto scans stop at this many candidates",
+                        summary = "Candidate cap for unknown scans",
+                        startAction = { PrefIcon(COUIIcons.ListView) },
                         onSelectedIndexChange = {
                             prefs.updateCap(listOf(100000, 500000, 1000000, 4000000)[it])
                         },
@@ -497,6 +953,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         selectedIndex = prefs.fuzzyMode,
                         title = "Fuzzy tolerance",
                         summary = "Used by Fuzzy search",
+                        startAction = { PrefIcon(COUIIcons.Search) },
                         onSelectedIndexChange = { prefs.updateFuzzyMode(it) },
                     )
                 }
@@ -521,7 +978,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         summary = "How often frozen values are rewritten",
                         valueText = "${prefs.freezeMs} ms",
                         valueRange = 20f..500f, steps = 47,
-                        startAction = { Icon(COUIIcons.Timer, contentDescription = null) },
+                        startAction = { PrefIcon(COUIIcons.Timer) },
                     )
                 }
                 item {
@@ -532,7 +989,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                         summary = "Live value refresh in results",
                         valueText = "${prefs.refreshMs} ms",
                         valueRange = 500f..5000f, steps = 44,
-                        startAction = { Icon(COUIIcons.Refresh, contentDescription = null) },
+                        startAction = { PrefIcon(COUIIcons.Refresh) },
                     )
                 }
                 item {
@@ -544,20 +1001,65 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs) {
                     )
                 }
                 item {
+                    SwitchPreference(
+                        checked = prefs.autoReattach,
+                        onCheckedChange = { prefs.updateAutoReattach(it) },
+                        title = "Auto-reattach",
+                        summary = "Reattach automatically when the game returns",
+                    )
+                }
+                item {
                     ArrowPreference(
                         title = "Apply freeze interval now",
                         summary = "Sent to the root helper immediately",
-                        startAction = { Icon(COUIIcons.Backup, contentDescription = null) },
+                        startAction = { PrefIcon(COUIIcons.Backup) },
                         onClick = { actions.applyFreezeInterval() },
                     )
                 }
             }
         }
-        Text(
-            "NexScope ${appVersion(LocalContext.current)} · COUI 2.3.0 (ColorOS 17 design) · original clean-room engine",
-            style = COUITheme.textStyles.bodyXS,
-            color = COUITheme.colorScheme.labelSecondary,
-            modifier = Modifier.padding(bottom = 110.dp),
-        )
+        PreferenceCategory(title = "Backup")
+        Card(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+            CardListGroup {
+                item {
+                    ArrowPreference(
+                        title = "Export settings",
+                        summary = "Copy settings, saved entries and scripts as JSON",
+                        startAction = { PrefIcon(COUIIcons.Backup) },
+                        onClick = {
+                            copyText(ctx, "nexscope-settings", prefs.exportJson())
+                            toast(ctx, "Settings JSON copied")
+                        },
+                    )
+                }
+                item {
+                    ArrowPreference(
+                        title = "Import settings",
+                        summary = "Apply a settings JSON from the clipboard",
+                        startAction = { PrefIcon(COUIIcons.Refresh) },
+                        onClick = {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                                as android.content.ClipboardManager
+                            val text = cm.primaryClip?.getItemAt(0)
+                                ?.coerceToText(ctx)?.toString().orEmpty()
+                            if (text.isNotBlank() && prefs.importJson(text)) {
+                                Session.loadSaved(prefs)
+                                toast(ctx, "Settings imported")
+                            } else {
+                                toast(ctx, "Clipboard does not hold a settings JSON")
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+            IconLabel(COUIIcons.Info, "About")
+            Spacer(Modifier.height(8.dp))
+            InfoRow("Version", appVersion(LocalContext.current))
+            InfoRow("Design", "COUI 2.3.0 · ColorOS 17")
+            InfoRow("Engine", "Original clean-room root helper")
+        }
+        Spacer(Modifier.height(110.dp))
     }
 }

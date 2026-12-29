@@ -23,7 +23,7 @@ print("dummy:", info)
 kv = dict(p.split("=", 1) for p in info.split())
 pid = kv["pid"]; coins = kv["coins"]; heap10 = kv["heap10"]; vault = kv["vault"]
 moves = kv["moves"]; decoys = kv["decoys"]; big = kv["big"]
-moves64 = kv["moves64"]; decoys64 = kv["decoys64"]
+moves64 = kv["moves64"]; decoys64 = kv["decoys64"]; ptr2 = kv["ptr2"]
 def dummy_cmd(s):
     dummy.stdin.write(s + "\n"); dummy.stdin.flush(); time.sleep(0.1)
 def result_rows(extra=""):
@@ -213,6 +213,54 @@ time.sleep(0.4)
 fl = cmd("freezelist")[1:]
 check("freeze auto-stops on unreadable address",
       not any(l.split("\t")[0] == "1000" for l in fl))
+# --- v2.4: dump / module+offset / fast results / cancel sync ---
+r = cmd(f"dump {coins} 64")
+check("dump returns hex lines", r[0].startswith("OK") and len(r) == 3 and len(r[1]) == 64)
+r = cmd(f"modref {coins}")
+check("modref is path+offset", r[0].startswith("OK /") and "+0x" in r[0])
+ref = r[0][3:]
+path, off = ref.rsplit("+", 1)
+r = cmd(f"resolve {off} {path}")
+check("resolve round-trips to coins", r[0] == "OK " + coins[2:])
+cmd("scan i32 game exact 13")
+rows_full = result_rows("match=13")
+rows_fast = result_rows("match=13 fast=1")
+check("fast results reuse order", [x[0] for x in rows_fast] == [x[0] for x in rows_full])
+check("results rows carry module ref column", all(len(x) >= 5 for x in rows_full))
+r = cmd(f"pointer {heap10} heap")
+check("pointer rows carry module ref column",
+      len(r) > 1 and all(len(l.split("\t")) >= 4 for l in r[1:]))
+# cancel is fire-and-forget: protocol must stay in sync afterwards
+helper.stdin.write("scan i8 all unknown cap=4000000\ncancel\n")
+helper.stdin.flush()
+lines = []
+while True:
+    l = helper.stdout.readline().rstrip("\n")
+    if l == "END":
+        break
+    lines.append(l)
+print("> scan+cancel =>", lines[:2])
+check("cancel stops scan and keeps protocol in sync",
+      lines and lines[0].startswith("OK") and "cancelled" in lines[0])
+check("ping after cancel", cmd("ping")[0].startswith("OK pong"))
+# --- v2.6: ptrchain / batch / alive ---
+check("alive reports 1", cmd("alive")[0] == "OK 1")
+r = cmd(f"ptrchain {heap10} heap 2")
+chain_rows = [l.split("\t") for l in r[1:]]
+check("ptrchain depth2 finds ptr2 chain",
+      any(len(x) >= 4 and x[0] == ptr2[2:] and x[1] == "0,0" for x in chain_rows))
+cmd("scan i32 game exact 13")
+r = cmd("writeall i32 777")
+check("writeall writes hits", r[0].startswith("OK") and int(r[0].split()[1]) >= 1)
+rows = result_rows()
+check("writeall value landed", rows and all(x[1] == "777" for x in rows))
+r = cmd("freezeall i32 888")
+check("freezeall freezes hits", r[0].startswith("OK") and int(r[0].split()[1]) >= 1)
+time.sleep(0.3)
+rows = result_rows()
+check("freezeall value held", rows and all(x[1] == "888" for x in rows))
+for x in rows:
+    cmd(f"unfreeze 0x{x[0]}")
 cmd("quit")
 dummy.stdin.write("quit\n"); dummy.stdin.flush()
 print("RESULT:", "ALL PASS" if not fails else f"FAILURES {fails}")

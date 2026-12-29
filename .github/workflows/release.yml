@@ -142,7 +142,7 @@ jobs:
           name: NexScope-${{ steps.version.outputs.tag_name }}
           path: release_artifacts/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
