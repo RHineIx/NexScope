@@ -71,20 +71,6 @@ import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.Text
 import io.github.suqi8.coui.kmp.basic.TopAppBar
 import io.github.suqi8.coui.kmp.basic.rememberTopAppBarState
-import io.github.suqi8.coui.kmp.icon.COUIIcons
-import io.github.suqi8.coui.kmp.icon.extended.Backup
-import io.github.suqi8.coui.kmp.icon.extended.Close
-import io.github.suqi8.coui.kmp.icon.extended.Home
-import io.github.suqi8.coui.kmp.icon.extended.Info
-import io.github.suqi8.coui.kmp.icon.extended.Ok
-import io.github.suqi8.coui.kmp.icon.extended.Search
-import io.github.suqi8.coui.kmp.icon.extended.SearchDevice
-import io.github.suqi8.coui.kmp.icon.extended.Layers
-import io.github.suqi8.coui.kmp.icon.extended.Lock
-import io.github.suqi8.coui.kmp.icon.extended.Refresh
-import io.github.suqi8.coui.kmp.icon.extended.Settings
-import io.github.suqi8.coui.kmp.icon.extended.Theme
-import io.github.suqi8.coui.kmp.icon.extended.GridView
 import androidx.compose.ui.graphics.lerp
 import android.graphics.Color as AndroidColor
 import androidx.compose.ui.graphics.toArgb
@@ -106,15 +92,7 @@ import io.github.suqi8.coui.kmp.anim.COUIEaseEasing
 import io.github.suqi8.coui.kmp.anim.folmeSpring
 import io.github.suqi8.coui.kmp.utils.CouiHapticEffect
 import io.github.suqi8.coui.kmp.utils.rememberCouiHaptic
-import io.github.suqi8.coui.kmp.icon.extended.Edit
 import io.github.suqi8.coui.kmp.squircle.SquircleShape
-import io.github.suqi8.coui.kmp.icon.extended.ListView
-import io.github.suqi8.coui.kmp.icon.extended.Sort
-import io.github.suqi8.coui.kmp.icon.extended.Location
-import io.github.suqi8.coui.kmp.icon.extended.Hide
-import io.github.suqi8.coui.kmp.icon.extended.ThemeFill
-import io.github.suqi8.coui.kmp.icon.extended.Timer
-import io.github.suqi8.coui.kmp.icon.extended.Tune
 import io.github.suqi8.coui.kmp.preference.ArrowPreference
 import io.github.suqi8.coui.kmp.preference.OverlayDropdownPreference
 import io.github.suqi8.coui.kmp.preference.PreferenceCategory
@@ -146,9 +124,20 @@ class MainActivity : ComponentActivity() {
         Session.loadSaved(prefs)
         val actions = Actions(this)
         setContent {
+            val baseDensity = androidx.compose.ui.platform.LocalDensity.current
+            val scaledDensity = remember(baseDensity, prefs.pageScale) {
+                androidx.compose.ui.unit.Density(
+                    density = baseDensity.density * prefs.pageScale,
+                    fontScale = baseDensity.fontScale * prefs.pageScale,
+                )
+            }
             val controller = remember(prefs.themeMode, prefs.accent, prefs.paletteStyle, prefs.colorSpec, prefs.darkStyle) { prefs.themeController() }
-            COUITheme(controller = controller) {
-                App(actions, prefs, ::startOverlay, ::stopOverlay)
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides scaledDensity
+            ) {
+                COUITheme(controller = controller) {
+                    App(actions, prefs, ::startOverlay, ::stopOverlay)
+                }
             }
         }
         actions.connect()
@@ -180,8 +169,8 @@ class MainActivity : ComponentActivity() {
 }
 
 private val tabs = listOf(
-    "Home" to COUIIcons.Home,
-    "Settings" to COUIIcons.Settings,
+    "Home" to TablerIcons.Home,
+    "Settings" to TablerIcons.Settings,
 )
 
 /**
@@ -562,7 +551,7 @@ private fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            COUIIcons.Refresh,
+                            TablerIcons.Refresh,
                             contentDescription = "Reconnect root helper",
                             tint = Color.White,
                             modifier = Modifier.size(15.dp).rotate(refreshAngle),
@@ -581,7 +570,7 @@ private fun HomeScreen(
 
         // Root details.
         Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
-            IconLabel(COUIIcons.Lock, "Root")
+            IconLabel(TablerIcons.Lock, "Root")
             Spacer(Modifier.height(10.dp))
             InfoRow("Helper uid", if (Session.rootUid >= 0) "${Session.rootUid}" else "—")
             InfoRow("SELinux", Session.sysSelinux ?: selinuxMode())
@@ -599,7 +588,7 @@ private fun HomeScreen(
 
         // Overlay launch.
         Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
-            IconLabel(COUIIcons.Layers, "Floating overlay")
+            IconLabel(TablerIcons.Layers, "Floating overlay")
             Text(
                 "Bubble + search panel over your game. Select the process, search, " +
                     "refine, write and freeze from inside the panel.",
@@ -623,7 +612,7 @@ private fun HomeScreen(
             if (Session.overlayRunning) {
                 NexButton(
                     onClick = stopOverlay, modifier = Modifier.fillMaxWidth(),
-                    text = "Stop overlay", icon = COUIIcons.Close,
+                    text = "Stop overlay", icon = TablerIcons.X,
                 )
             } else {
                 NexButton(
@@ -631,7 +620,7 @@ private fun HomeScreen(
                     primary = true,
                     modifier = Modifier.fillMaxWidth(),
                     text = if (canOverlay) "Start overlay" else "Allow overlay permission",
-                    icon = COUIIcons.Layers,
+                    icon = TablerIcons.Layers,
                 )
             }
         }
@@ -639,7 +628,7 @@ private fun HomeScreen(
 
         // Phone info — detected values only, as tiles.
         Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
-            IconLabel(COUIIcons.SearchDevice, "Phone")
+            IconLabel(TablerIcons.DeviceMobile, "Phone")
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 InfoTile("Model", "${Build.MANUFACTURER} ${Build.MODEL}", Modifier.weight(1f))
@@ -667,7 +656,7 @@ private fun HomeScreen(
         NexButton(
             onClick = openSettings,
             modifier = Modifier.fillMaxWidth(),
-            text = "Settings", icon = COUIIcons.Settings,
+            text = "Settings", icon = TablerIcons.Settings,
         )
         Spacer(Modifier.height(110.dp))
     }
@@ -799,7 +788,7 @@ private fun AccentSwatches(prefs: Prefs) {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PrefIcon(COUIIcons.ThemeFill)
+            PrefIcon(TablerIcons.ColorSwatch)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -865,7 +854,7 @@ private fun AccentSwatches(prefs: Prefs) {
                     ) {
                         if (selected) {
                             Icon(
-                                COUIIcons.Ok,
+                                TablerIcons.Check,
                                 contentDescription = Prefs.accentNames.getOrElse(i) { "Color" },
                                 tint = checkTint,
                                 modifier = Modifier.size(18.dp),
@@ -939,7 +928,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         selectedIndex = prefs.themeMode,
                         title = "Theme",
                         summary = "App and floating panel",
-                        startAction = { PrefIcon(COUIIcons.Theme) },
+                        startAction = { PrefIcon(TablerIcons.Palette) },
                         onSelectedIndexChange = { prefs.updateThemeMode(it) },
                     )
                 }
@@ -955,8 +944,22 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         } else {
                             "Applies when a Monet seed color is picked"
                         },
-                        startAction = { PrefIcon(COUIIcons.Layers) },
+                        startAction = { PrefIcon(TablerIcons.Layers) },
                         onSelectedIndexChange = { prefs.updatePaletteStyle(it) },
+                    )
+                }
+                item {
+                    SliderPreference(
+                        value = prefs.pageScale,
+                        onValueChange = {
+                            val snapped = (kotlin.math.round(it * 20f) / 20f).coerceIn(0.70f, 1.15f)
+                            prefs.updatePageScale(snapped)
+                        },
+                        title = "Page scale",
+                        summary = "Adjust the app display scale",
+                        valueText = "${(prefs.pageScale * 100).toInt()}%",
+                        valueRange = 0.70f..1.15f, steps = 8,
+                        startAction = { PrefIcon(TablerIcons.ZoomScan) },
                     )
                 }
             }
@@ -965,6 +968,20 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
         Card(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
             CardListGroup {
                 item { PanelPresets(prefs) }
+                item {
+                    SliderPreference(
+                        value = prefs.panelScale,
+                        onValueChange = {
+                            val snapped = (kotlin.math.round(it * 20f) / 20f).coerceIn(0.70f, 1.15f)
+                            prefs.updatePanelScale(snapped)
+                        },
+                        title = "Panel scale",
+                        summary = "Adjust the floating panel display scale",
+                        valueText = "${(prefs.panelScale * 100).toInt()}%",
+                        valueRange = 0.70f..1.15f, steps = 8,
+                        startAction = { PrefIcon(TablerIcons.ZoomScan) },
+                    )
+                }
                 item {
                     SliderPreference(
                         value = prefs.panelOpacity,
@@ -1047,7 +1064,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         items = Prefs.bubbleShapeNames,
                         selectedIndex = prefs.bubbleShape,
                         title = "Bubble shape",
-                        startAction = { PrefIcon(COUIIcons.GridView) },
+                        startAction = { PrefIcon(TablerIcons.LayoutGrid) },
                         onSelectedIndexChange = { prefs.updateBubbleShape(it) },
                     )
                 }
@@ -1078,7 +1095,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         selectedIndex = prefs.startTab,
                         title = "Start tab",
                         summary = "Tab shown when the panel opens",
-                        startAction = { PrefIcon(COUIIcons.ListView) },
+                        startAction = { PrefIcon(TablerIcons.ListDetails) },
                         onSelectedIndexChange = { prefs.updateStartTab(it) },
                     )
                 }
@@ -1102,7 +1119,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                     ArrowPreference(
                         title = "Reset panel customization",
                         summary = "Panel and bubble appearance back to defaults",
-                        startAction = { PrefIcon(COUIIcons.Refresh) },
+                        startAction = { PrefIcon(TablerIcons.Refresh) },
                         onClick = { prefs.resetPanelCustomization() },
                     )
                 }
@@ -1117,7 +1134,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         selectedIndex = Session.types.indexOf(prefs.defaultType).coerceAtLeast(0),
                         title = "Default type",
                         summary = "f32 for health/HP in most games",
-                        startAction = { PrefIcon(COUIIcons.Edit) },
+                        startAction = { PrefIcon(TablerIcons.Edit) },
                         onSelectedIndexChange = { prefs.updateDefaultType(Session.types[it]) },
                     )
                 }
@@ -1127,7 +1144,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         selectedIndex = Session.regions.indexOf(prefs.defaultRegion).coerceAtLeast(0),
                         title = "Default region",
                         summary = "game = where game values live",
-                        startAction = { PrefIcon(COUIIcons.Location) },
+                        startAction = { PrefIcon(TablerIcons.MapPin) },
                         onSelectedIndexChange = { prefs.updateDefaultRegion(Session.regions[it]) },
                     )
                 }
@@ -1137,7 +1154,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         selectedIndex = listOf(0, 1, 2, 4, 8).indexOf(prefs.align).coerceAtLeast(0),
                         title = "Search alignment",
                         summary = "Smaller finds unaligned values, slower",
-                        startAction = { PrefIcon(COUIIcons.Sort) },
+                        startAction = { PrefIcon(TablerIcons.ArrowsSort) },
                         onSelectedIndexChange = { prefs.updateAlign(listOf(0, 1, 2, 4, 8)[it]) },
                     )
                 }
@@ -1148,7 +1165,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                             .indexOf(prefs.cap).coerceAtLeast(0),
                         title = "Max results",
                         summary = "Candidate cap for unknown scans",
-                        startAction = { PrefIcon(COUIIcons.ListView) },
+                        startAction = { PrefIcon(TablerIcons.ListDetails) },
                         onSelectedIndexChange = {
                             prefs.updateCap(listOf(100000, 500000, 1000000, 4000000)[it])
                         },
@@ -1160,7 +1177,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         selectedIndex = prefs.fuzzyMode,
                         title = "Fuzzy tolerance",
                         summary = "Used by Fuzzy search",
-                        startAction = { PrefIcon(COUIIcons.Search) },
+                        startAction = { PrefIcon(TablerIcons.Search) },
                         onSelectedIndexChange = { prefs.updateFuzzyMode(it) },
                     )
                 }
@@ -1185,7 +1202,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         summary = "How often frozen values are rewritten",
                         valueText = "${prefs.freezeMs} ms",
                         valueRange = 20f..500f, steps = 47,
-                        startAction = { PrefIcon(COUIIcons.Timer) },
+                        startAction = { PrefIcon(TablerIcons.Clock) },
                     )
                 }
                 item {
@@ -1196,7 +1213,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         summary = "Live value refresh in results",
                         valueText = "${prefs.refreshMs} ms",
                         valueRange = 500f..5000f, steps = 44,
-                        startAction = { PrefIcon(COUIIcons.Refresh) },
+                        startAction = { PrefIcon(TablerIcons.Refresh) },
                     )
                 }
                 item {
@@ -1219,7 +1236,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                     ArrowPreference(
                         title = "Apply freeze interval now",
                         summary = "Sent to the root helper immediately",
-                        startAction = { PrefIcon(COUIIcons.Backup) },
+                        startAction = { PrefIcon(TablerIcons.CloudUpload) },
                         onClick = { actions.applyFreezeInterval() },
                     )
                 }
@@ -1232,7 +1249,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                     ArrowPreference(
                         title = "Export settings",
                         summary = "Copy settings, saved entries and scripts as JSON",
-                        startAction = { PrefIcon(COUIIcons.Backup) },
+                        startAction = { PrefIcon(TablerIcons.CloudUpload) },
                         onClick = {
                             copyText(ctx, "nexscope-settings", prefs.exportJson())
                             toast(ctx, "Settings JSON copied")
@@ -1243,7 +1260,7 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                     ArrowPreference(
                         title = "Import settings",
                         summary = "Apply a settings JSON from the clipboard",
-                        startAction = { PrefIcon(COUIIcons.Refresh) },
+                        startAction = { PrefIcon(TablerIcons.CloudDownload) },
                         onClick = {
                             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
                                 as android.content.ClipboardManager
@@ -1260,12 +1277,67 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                 }
             }
         }
+        PreferenceCategory(title = "About")
         Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
-            IconLabel(COUIIcons.Info, "About")
+            IconLabel(TablerIcons.InfoCircle, "NexScope")
             Spacer(Modifier.height(8.dp))
-            InfoRow("Version", appVersion(LocalContext.current))
-            InfoRow("Design", "COUI 2.3.0 · ColorOS 17")
-            InfoRow("Engine", "Original clean-room root helper")
+            InfoRow("Version", appVersion(ctx))
+            InfoRow("Author", "RHineIx")
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    Modifier.weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(COUITheme.colorScheme.container12)
+                        .border(1.dp, COUITheme.colorScheme.primary.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                        .clickable {
+                            runCatching {
+                                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/RHineIx/NexScope")))
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        TablerIcons.BrandGithub, contentDescription = "GitHub",
+                        tint = COUITheme.colorScheme.primary, modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        "GitHub",
+                        style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.SemiBold),
+                        color = COUITheme.colorScheme.labelPrimary,
+                        maxLines = 1,
+                    )
+                }
+                Row(
+                    Modifier.weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(COUITheme.colorScheme.container12)
+                        .border(1.dp, COUITheme.colorScheme.primary.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                        .clickable {
+                            runCatching {
+                                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/RHineIx")))
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        TablerIcons.BrandTelegram, contentDescription = "Telegram",
+                        tint = COUITheme.colorScheme.primary, modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        "Telegram",
+                        style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.SemiBold),
+                        color = COUITheme.colorScheme.labelPrimary,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(110.dp))
     }

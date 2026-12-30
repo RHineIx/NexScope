@@ -22,9 +22,9 @@ android {
         applicationId = "dev.rhineix.nexscope"
         minSdk = 26
         targetSdk = 36
-        // CI passes these from the release tag; defaults match v2.6.1.
-        versionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toInt() ?: 20700
-        versionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "2.7.0"
+        // CI passes these from the release tag; defaults match v2.8.0.
+        versionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toInt() ?: 20800
+        versionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "2.8.0"
         ndk { abiFilters.add("arm64-v8a") }
     }
 
@@ -46,8 +46,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (signingConfigs.getByName("release").storeFile != null) {
                 signingConfig = signingConfigs.getByName("release")
             }

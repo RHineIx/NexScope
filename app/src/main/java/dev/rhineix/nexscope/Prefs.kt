@@ -108,6 +108,10 @@ class Prefs private constructor(ctx: Context) {
         private set
     var timeScale by mutableFloatStateOf(clampTimeScale(sp.getFloat("timeScale", DEFAULT_TIME_SCALE)))
         private set
+    var pageScale by mutableFloatStateOf(sp.getFloat("pageScale", 1.0f).coerceIn(0.70f, 1.15f))
+        private set
+    var panelScale by mutableFloatStateOf(sp.getFloat("panelScale", 1.0f).coerceIn(0.70f, 1.15f))
+        private set
 
     fun updateThemeMode(v: Int) { themeMode = v; sp.edit().putInt("themeMode", v).apply() }
     fun updateAccent(v: Int) { val c = v.coerceIn(0, accentSeeds.lastIndex); accent = c; sp.edit().putInt("accent", c).apply() }
@@ -141,13 +145,15 @@ class Prefs private constructor(ctx: Context) {
     fun updateRememberTab(v: Boolean) { rememberTab = v; sp.edit().putBoolean("rememberTab", v).apply() }
     fun updateLastTab(v: Int) { lastTab = v; sp.edit().putInt("lastTab", v).apply() }
     fun updateCloseOnAttach(v: Boolean) { closeOnAttach = v; sp.edit().putBoolean("closeOnAttach", v).apply() }
+    fun updatePageScale(v: Float) { pageScale = v.coerceIn(0.70f, 1.15f); sp.edit().putFloat("pageScale", pageScale).apply() }
+    fun updatePanelScale(v: Float) { panelScale = v.coerceIn(0.70f, 1.15f); sp.edit().putFloat("panelScale", panelScale).apply() }
 
     /** Panel/bubble appearance back to defaults (theme + search prefs kept). */
     fun resetPanelCustomization() {
         updatePanelOpacity(0.97f); updatePanelWidth(360); updatePanelHeightPct(94)
         updateCornerRadius(24); updateShowDragHandle(true); updatePanelBorder(true)
         updateBubbleSize(56); updateBubbleOpacity(0.95f); updateBubbleShape(0)
-        updateBubbleBadge(true); updateBubbleSnap(false)
+        updateBubbleBadge(true); updateBubbleSnap(false); updatePanelScale(1.0f)
     }
 
     fun updatePanelPos(x: Int, y: Int) {
@@ -248,6 +254,8 @@ class Prefs private constructor(ctx: Context) {
         hexInput = sp.getBoolean("hexInput", false)
         fuzzyMode = sp.getInt("fuzzyMode", 0)
         paletteStyle = sp.getInt("paletteStyle", 0)
+        pageScale = sp.getFloat("pageScale", 1.0f).coerceIn(0.70f, 1.15f)
+        panelScale = sp.getFloat("panelScale", 1.0f).coerceIn(0.70f, 1.15f)
         colorSpec = sp.getInt("colorSpec", 0)
         darkStyle = sp.getInt("darkStyle", 0)
         panelHeightPct = sp.getInt("panelHeightPct", 94)

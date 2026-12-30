@@ -57,21 +57,6 @@ import io.github.suqi8.coui.kmp.basic.Text
 import io.github.suqi8.coui.kmp.basic.TextButton
 import io.github.suqi8.coui.kmp.basic.TextField
 import io.github.suqi8.coui.kmp.basic.TextFieldMode
-import io.github.suqi8.coui.kmp.icon.COUIIcons
-import io.github.suqi8.coui.kmp.icon.extended.ChevronForward
-import io.github.suqi8.coui.kmp.icon.extended.Copy
-import io.github.suqi8.coui.kmp.icon.extended.Delete
-import io.github.suqi8.coui.kmp.icon.extended.Edit
-import io.github.suqi8.coui.kmp.icon.extended.ExpandLess
-import io.github.suqi8.coui.kmp.icon.extended.ExpandMore
-import io.github.suqi8.coui.kmp.icon.extended.Favorites
-import io.github.suqi8.coui.kmp.icon.extended.Info
-import io.github.suqi8.coui.kmp.icon.extended.Lock
-import io.github.suqi8.coui.kmp.icon.extended.Pin
-import io.github.suqi8.coui.kmp.icon.extended.Refresh
-import io.github.suqi8.coui.kmp.icon.extended.Scan
-import io.github.suqi8.coui.kmp.icon.extended.Search
-import io.github.suqi8.coui.kmp.icon.extended.Unlock
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import io.github.suqi8.coui.kmp.utils.CouiHapticEffect
 import io.github.suqi8.coui.kmp.utils.rememberCouiHaptic
@@ -284,7 +269,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                COUIIcons.Search, contentDescription = null,
+                TablerIcons.Search, contentDescription = null,
                 tint = COUITheme.colorScheme.primary, modifier = Modifier.size(16.dp),
             )
             Spacer(Modifier.width(8.dp))
@@ -304,7 +289,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
             )
             Spacer(Modifier.width(2.dp))
             Icon(
-                if (controlsOpen) COUIIcons.ExpandLess else COUIIcons.ExpandMore,
+                if (controlsOpen) TablerIcons.ChevronUp else TablerIcons.ChevronDown,
                 contentDescription = null,
                 tint = COUITheme.colorScheme.primary,
                 modifier = Modifier.size(16.dp),
@@ -428,7 +413,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                 enabled = !Session.busy,
                 modifier = Modifier.weight(1f),
                 text = if (addressInput != null) "Go to address" else "Search",
-                icon = COUIIcons.Search,
+                icon = TablerIcons.Search,
             )
             NexTextButton(
                 text = "Unknown",
@@ -452,7 +437,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                COUIIcons.Info, contentDescription = null,
+                TablerIcons.InfoCircle, contentDescription = null,
                 tint = COUITheme.colorScheme.primary,
                 modifier = Modifier.size(16.dp),
             )
@@ -473,57 +458,65 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                 )
             }
         }
-        // Guided next step (GG-simple) while many candidates remain.
-        if (Session.count > 5 && Session.matchValue != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Clean grouped Refine card — shown only when candidates exist.
+        if (Session.count > 0) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(COUITheme.colorScheme.container12)
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 NexButton(
                     onClick = {
                         buzz(); dismissKeyboard()
-                        actions.refine("decreased",
-                            normalizeValue(value, Session.scanType, prefs.hexInput))
+                        actions.refine("exact", normalizeValue(value, Session.scanType, prefs.hexInput))
                     },
                     primary = true, small = true, enabled = !Session.busy,
-                    modifier = Modifier.weight(1f),
-                    text = "I changed it ↓ Decreased",
-                )
-                NexButton(
-                    onClick = {
-                        buzz(); dismissKeyboard()
-                        actions.refine("exact",
-                            normalizeValue(value, Session.scanType, prefs.hexInput))
-                    },
-                    small = true, enabled = !Session.busy,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     text = "Refine = ${value.ifBlank { Session.matchValue ?: "value" }}",
+                    icon = TablerIcons.Filter,
                 )
-            }
-            Spacer(Modifier.height(6.dp))
-        }
-        // Refine row: direction chips + one prominent exact refine.
-        ChipFlow {
-            listOf(
-                "changed" to "Changed", "unchanged" to "Unchanged",
-                "increased" to "Increased", "decreased" to "Decreased",
-            ).forEach { (id, label) ->
-                NexChip(selected = false, label = label, enabled = !Session.busy) {
-                    buzz(); dismissKeyboard()
-                    actions.refine(id, normalizeValue(value, Session.scanType, prefs.hexInput))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "changed" to "≠ Chg",
+                        "unchanged" to "= Same",
+                        "increased" to "↑ Inc",
+                        "decreased" to "↓ Dec",
+                    ).forEach { (id, label) ->
+                        Box(
+                            Modifier.weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(COUITheme.colorScheme.primary.copy(alpha = 0.10f))
+                                .clickable(enabled = !Session.busy) {
+                                    buzz(); dismissKeyboard()
+                                    actions.refine(id, normalizeValue(value, Session.scanType, prefs.hexInput))
+                                }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label,
+                                style = COUITheme.textStyles.bodyXS.copy(
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                ),
+                                color = COUITheme.colorScheme.primary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
-            NexButton(
-                onClick = {
-                    buzz(); dismissKeyboard()
-                    actions.refine("exact", normalizeValue(value, Session.scanType, prefs.hexInput))
-                },
-                primary = true, small = true, enabled = !Session.busy,
-                text = "Refine = value",
-            )
         }
         if (Session.count > 1 && !Session.addressMode) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 NexButton(
-                    text = "Write all ${Session.count}",
+                    text = "Write all (${Session.count})",
+                    icon = TablerIcons.Edit,
                     small = true, enabled = !Session.busy && value.isNotBlank(),
                     modifier = Modifier.weight(1f),
                     onClick = { buzz(); dismissKeyboard(); actions.batchWrite(
@@ -531,6 +524,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                 )
                 NexButton(
                     text = "Freeze all",
+                    icon = TablerIcons.Lock,
                     small = true, enabled = !Session.busy && value.isNotBlank(),
                     modifier = Modifier.weight(1f),
                     onClick = { buzz(); dismissKeyboard(); actions.batchWrite(
@@ -596,7 +590,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    COUIIcons.Lock, contentDescription = "Frozen",
+                                    TablerIcons.Lock, contentDescription = "Frozen",
                                     tint = COUITheme.colorScheme.orange,
                                     modifier = Modifier.size(14.dp),
                                 )
@@ -928,7 +922,7 @@ fun ResultsList(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    COUIIcons.Lock, contentDescription = "Frozen",
+                                    TablerIcons.Lock, contentDescription = "Frozen",
                                     tint = COUITheme.colorScheme.orange,
                                     modifier = Modifier.size(14.dp),
                                 )
@@ -1147,7 +1141,7 @@ fun SavedList(actions: Actions, prefs: Prefs) {
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            COUIIcons.Favorites, contentDescription = null,
+                            TablerIcons.Bookmark, contentDescription = null,
                             tint = COUITheme.colorScheme.primary, modifier = Modifier.size(15.dp),
                         )
                         Spacer(Modifier.width(6.dp))
@@ -1164,7 +1158,7 @@ fun SavedList(actions: Actions, prefs: Prefs) {
                         )
                         if (effAddr in Session.frozen) {
                             Icon(
-                                COUIIcons.Lock, contentDescription = "Frozen",
+                                TablerIcons.Lock, contentDescription = "Frozen",
                                 tint = COUITheme.colorScheme.primary,
                                 modifier = Modifier.size(14.dp),
                             )
@@ -1513,7 +1507,7 @@ fun AppIcon(pkg: String, size: androidx.compose.ui.unit.Dp = 42.dp) {
         Image(bmp.asImageBitmap(), contentDescription = null, modifier = Modifier.size(size))
     } else {
         Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-            Icon(COUIIcons.Scan, contentDescription = null, modifier = Modifier.size(size * 0.57f))
+            Icon(TablerIcons.Scan, contentDescription = null, modifier = Modifier.size(size * 0.57f))
         }
     }
 }
@@ -1558,7 +1552,7 @@ fun ProcessPickerList(actions: Actions, compact: Boolean, onPicked: () -> Unit) 
             Switch(checked = showSystem, onCheckedChange = { showSystem = it })
             Spacer(Modifier.width(4.dp))
             IconButton(onClick = { reload() }, minWidth = 36.dp, minHeight = 36.dp) {
-                Icon(COUIIcons.Refresh, contentDescription = "Refresh",
+                Icon(TablerIcons.Refresh, contentDescription = "Refresh",
                     modifier = Modifier.size(18.dp))
             }
         }
@@ -1625,7 +1619,7 @@ fun ProcessPickerList(actions: Actions, compact: Boolean, onPicked: () -> Unit) 
                             )
                             Spacer(Modifier.width(6.dp))
                         }
-                        Icon(COUIIcons.ChevronForward, contentDescription = null,
+                        Icon(TablerIcons.ChevronRight, contentDescription = null,
                             tint = COUITheme.colorScheme.labelSecondary,
                             modifier = Modifier.size(16.dp))
                     }
@@ -1637,7 +1631,7 @@ fun ProcessPickerList(actions: Actions, compact: Boolean, onPicked: () -> Unit) 
 }
 
 
-val PinIcon get() = COUIIcons.Pin
-val UnlockIcon get() = COUIIcons.Unlock
-val CopyIcon get() = COUIIcons.Copy
-val DeleteIcon get() = COUIIcons.Delete
+val PinIcon get() = TablerIcons.Pin
+val UnlockIcon get() = TablerIcons.LockOpen
+val CopyIcon get() = TablerIcons.Copy
+val DeleteIcon get() = TablerIcons.Trash

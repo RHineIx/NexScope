@@ -84,10 +84,6 @@ import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.Slider
 import io.github.suqi8.coui.kmp.basic.TabRow
 import io.github.suqi8.coui.kmp.basic.Text
-import io.github.suqi8.coui.kmp.icon.COUIIcons
-import io.github.suqi8.coui.kmp.icon.extended.ChevronBackward
-import io.github.suqi8.coui.kmp.icon.extended.Close
-import io.github.suqi8.coui.kmp.icon.extended.Search
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import io.github.suqi8.coui.kmp.utils.CouiHapticEffect
 import io.github.suqi8.coui.kmp.utils.rememberCouiHaptic
@@ -443,7 +439,6 @@ private fun OverlayRoot(
                     if (expanded) Modifier.height(maxPanelHeight)
                     else Modifier.heightIn(max = maxPanelHeight)
                 )
-                .shadow(18.dp, RoundedCornerShape(prefs.cornerRadius.dp))
                 .clip(RoundedCornerShape(prefs.cornerRadius.dp))
                 // Map the opacity pref so even the Glass preset stays readable
                 // over a bright game: 60% -> 82% effective, 100% -> 100%.
@@ -451,15 +446,25 @@ private fun OverlayRoot(
                     COUITheme.colorScheme.backgroundWithCard
                         .copy(alpha = 0.55f + 0.45f * prefs.panelOpacity)
                 )
-                .then(
-                    if (prefs.panelBorder) Modifier.border(
-                        1.dp,
-                        COUITheme.colorScheme.primary.copy(alpha = 0.18f),
-                        RoundedCornerShape(prefs.cornerRadius.dp),
-                    ) else Modifier
+                .border(
+                    1.dp,
+                    if (prefs.panelBorder) COUITheme.colorScheme.primary.copy(alpha = 0.22f)
+                    else COUITheme.colorScheme.labelPrimary.copy(alpha = 0.10f),
+                    RoundedCornerShape(prefs.cornerRadius.dp),
                 )
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
+            val baseDensity = androidx.compose.ui.platform.LocalDensity.current
+            val panelDensity = remember(baseDensity, prefs.panelScale) {
+                androidx.compose.ui.unit.Density(
+                    density = baseDensity.density * prefs.panelScale,
+                    fontScale = baseDensity.fontScale * prefs.panelScale,
+                )
+            }
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides panelDensity
+            ) {
+            Column(Modifier.fillMaxWidth().weight(1f, fill = expanded)) {
             // Drag handle.
             if (prefs.showDragHandle) Box(
                 Modifier.fillMaxWidth().height(22.dp)
@@ -496,7 +501,7 @@ private fun OverlayRoot(
                         onClick = { pickerOpen = false },
                         minWidth = 36.dp, minHeight = 36.dp,
                     ) {
-                        Icon(COUIIcons.ChevronBackward, contentDescription = "Back",
+                        Icon(TablerIcons.ChevronLeft, contentDescription = "Back",
                             modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(4.dp))
@@ -563,7 +568,7 @@ private fun OverlayRoot(
                     },
                     minWidth = 36.dp, minHeight = 36.dp,
                 ) {
-                    Icon(COUIIcons.Close, contentDescription = "Collapse",
+                    Icon(TablerIcons.X, contentDescription = "Collapse",
                         modifier = Modifier.size(18.dp))
                 }
             }
@@ -582,12 +587,53 @@ private fun OverlayRoot(
                 }
                 return@Column
             }
-            TabRow(
-                tabs = listOf("Search", "Saved", "Script", "Quick"),
-                selectedTabIndex = tab,
-                onTabSelected = { tab = it; prefs.updateLastTab(it) },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            val overlayTabs = remember {
+                listOf(
+                    "Search" to TablerIcons.Search,
+                    "Saved" to TablerIcons.Bookmark,
+                    "Script" to TablerIcons.Terminal2,
+                    "Quick" to TablerIcons.AdjustmentsHorizontal,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(COUITheme.colorScheme.container12)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                overlayTabs.forEachIndexed { idx, (label, iconVec) ->
+                    val selected = tab == idx
+                    Row(
+                        Modifier.weight(1f)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(
+                                if (selected) COUITheme.colorScheme.primary.copy(alpha = 0.18f)
+                                else Color.Transparent
+                            )
+                            .clickable { tab = idx; prefs.updateLastTab(idx) }
+                            .padding(vertical = 7.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            iconVec, contentDescription = label,
+                            tint = if (selected) COUITheme.colorScheme.primary else COUITheme.colorScheme.labelSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            label,
+                            style = COUITheme.textStyles.bodyXS.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = if (selected) COUITheme.colorScheme.primary else COUITheme.colorScheme.labelSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
             when (tab) {
                 0 -> SearchPanel(
                     actions, prefs, compact = true,
@@ -609,12 +655,24 @@ private fun OverlayRoot(
                     Spacer(Modifier.height(8.dp))
                 }
             }
+            }
+            }
     }
 }
 
 @Composable
 private fun QuickSettings(actions: Actions, prefs: Prefs, onClose: () -> Unit) {
     Column {
+        SectionTitle("Panel scale ${(prefs.panelScale * 100).toInt()}%")
+        Slider(
+            value = prefs.panelScale,
+            onValueChange = {
+                val snapped = (kotlin.math.round(it * 20f) / 20f).coerceIn(0.70f, 1.15f)
+                prefs.updatePanelScale(snapped)
+            },
+            valueRange = 0.70f..1.15f,
+            steps = 8,
+        )
         SectionTitle("Theme")
         ChipRow(listOf("System", "Light", "Dark"), listOf("System", "Light", "Dark")[prefs.themeMode]) {
             prefs.updateThemeMode(listOf("System", "Light", "Dark").indexOf(it))
@@ -630,26 +688,33 @@ private fun QuickSettings(actions: Actions, prefs: Prefs, onClose: () -> Unit) {
         SectionTitle("Panel opacity ${(prefs.panelOpacity * 100).toInt()}%")
         Slider(
             value = prefs.panelOpacity,
-            onValueChange = { prefs.updatePanelOpacity(it) },
+            onValueChange = {
+                val snapped = (kotlin.math.round(it * 20f) / 20f).coerceIn(0.60f, 1f)
+                prefs.updatePanelOpacity(snapped)
+            },
             valueRange = 0.6f..1f,
+            steps = 7,
         )
         SectionTitle("Panel height ${prefs.panelHeightPct}%")
         Slider(
             value = prefs.panelHeightPct.toFloat(),
-            onValueChange = { prefs.updatePanelHeightPct(it.toInt()) },
+            onValueChange = { prefs.updatePanelHeightPct((kotlin.math.round(it / 5f) * 5f).toInt()) },
             valueRange = 55f..100f,
+            steps = 8,
         )
         SectionTitle("Panel width ${prefs.panelWidth} dp")
         Slider(
             value = prefs.panelWidth.toFloat(),
-            onValueChange = { prefs.updatePanelWidth(it.toInt()) },
+            onValueChange = { prefs.updatePanelWidth((kotlin.math.round(it / 10f) * 10f).toInt()) },
             valueRange = 300f..440f,
+            steps = 13,
         )
         SectionTitle("Bubble size ${prefs.bubbleSize} dp")
         Slider(
             value = prefs.bubbleSize.toFloat(),
-            onValueChange = { prefs.updateBubbleSize(it.toInt()) },
+            onValueChange = { prefs.updateBubbleSize((kotlin.math.round(it / 5f) * 5f).toInt()) },
             valueRange = 40f..80f,
+            steps = 7,
         )
         SectionTitle("Bubble shape")
         ChipRow(Prefs.bubbleShapeNames, Prefs.bubbleShapeNames[prefs.bubbleShape]) {
@@ -753,7 +818,6 @@ private fun FloatingSpeedBubble(
         Box(
             Modifier
                 .size(prefs.bubbleSize.dp)
-                .shadow(10.dp, bubbleShape)
                 .clip(bubbleShape)
                 .background(
                     Brush.linearGradient(
@@ -908,7 +972,6 @@ private fun TimeScalePill(
     Column(
         Modifier
             .width(SPEED_PILL_WIDTH_DP.dp)
-            .shadow(16.dp, RoundedCornerShape(pillRadius))
             .clip(RoundedCornerShape(pillRadius))
             .background(pillBg)
             .border(1.dp, accent.copy(alpha = 0.30f), RoundedCornerShape(pillRadius))
