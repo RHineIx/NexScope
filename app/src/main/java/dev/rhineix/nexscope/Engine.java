@@ -47,9 +47,9 @@ public final class Engine {
 
     private Engine(Context app) { this.app = app; }
 
-    private File extractHelper() throws IOException {
-        File dst = new File(app.getFilesDir(), "nexscope-helper");
-        try (InputStream is = app.getAssets().open("nexscope-helper");
+    private File extractAsset(String assetName) throws IOException {
+        File dst = new File(app.getFilesDir(), assetName);
+        try (InputStream is = app.getAssets().open(assetName);
              FileOutputStream fos = new FileOutputStream(dst)) {
             byte[] buf = new byte[65536]; int n;
             while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
@@ -60,9 +60,13 @@ public final class Engine {
 
     private synchronized void ensureStarted() throws IOException {
         if (proc != null && connected) return;
-        File helper = extractHelper();
+        File helper = extractAsset("nexscope-helper");
+        File speedLib = extractAsset("libnexscope_speed.so");
         String cmd = "cp '" + helper.getAbsolutePath() + "' /data/local/tmp/nexscope-helper"
                 + " && chmod 755 /data/local/tmp/nexscope-helper"
+                + " && cp '" + speedLib.getAbsolutePath() + "' /data/local/tmp/libnexscope_speed.so"
+                + " && chmod 755 /data/local/tmp/libnexscope_speed.so"
+                + " && (chcon u:object_r:apk_data_file:s0 /data/local/tmp/libnexscope_speed.so 2>/dev/null || true)"
                 + " && exec /data/local/tmp/nexscope-helper";
         proc = new ProcessBuilder("su", "-c", cmd).start();
         // Drain stderr separately so su/root-manager noise never corrupts the protocol.

@@ -18,8 +18,15 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <dlfcn.h>
+#include <elf.h>
+#include <linux/ptrace.h>
+#include <sys/mman.h>
+#include <sys/ptrace.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -421,6 +428,320 @@ static std::string procName(int pid) {
     return std::string(buf);
 }
 
+
+// ---------- ARM64 time-scale engine (ptrace remote dlopen + shared mmap ctl) ----------
+static constexpr uint64_t kTsCtlMagic = 0x4E58545353484D31ULL;
+static constexpr uint32_t kTsCtlVersion = 1;
+static constexpr const char* kSpeedLibPath = "/data/local/tmp/libnexscope_speed.so";
+
+struct alignas(8) TimeScaleCtl {
+    uint64_t magic;
+    uint32_t version;
+    std::atomic<uint32_t> hooks;
+    std::atomic<uint64_t> seq;
+    std::atomic<double> scale;
+    uint64_t reserved[4];
+};
+static_assert(sizeof(TimeScaleCtl) == 64, "TimeScaleCtl must be 64 bytes");
+
+static int g_tsPid = -1;
+static long long g_tsPidStart = 0;
+static TimeScaleCtl* g_tsCtl = nullptr;
+static double g_tsScale = 1.0;
+
+static void closeTimeScaleCtl() {
+    if (g_tsCtl) {
+        munmap(g_tsCtl, sizeof(TimeScaleCtl));
+        g_tsCtl = nullptr;
+    }
+    g_tsPid = -1;
+    g_tsPidStart = 0;
+    g_tsScale = 1.0;
+}
+
+static uint64_t findModuleBase(int pid, const char* needle) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512];
+    uint64_t base = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, needle)) continue;
+        unsigned long long start = 0;
+        if (sscanf(line, "%llx-", &start) == 1) {
+            if (base == 0 || start < base) base = static_cast<uint64_t>(start);
+        }
+    }
+    fclose(f);
+    return base;
+}
+
+static uint64_t resolveRemoteSym(int pid, const char* modNeedle, const char* symName) {
+    void* handle = dlopen(modNeedle, RTLD_NOW | RTLD_NOLOAD);
+    if (!handle) handle = dlopen(modNeedle, RTLD_NOW);
+    if (!handle) return 0;
+    void* localSym = dlsym(handle, symName);
+    if (!localSym) return 0;
+    uint64_t localBase = findModuleBase(getpid(), modNeedle);
+    uint64_t remoteBase = findModuleBase(pid, modNeedle);
+    if (!localBase || !remoteBase) return 0;
+    uintptr_t localAddr = reinterpret_cast<uintptr_t>(localSym);
+    if (localAddr < localBase) return 0;
+    return remoteBase + static_cast<uint64_t>(localAddr - localBase);
+}
+
+static bool ensureTimeScaleCtl(int pid, std::string& errOut) {
+    if (g_tsCtl && g_tsPid == pid && g_tsPidStart == g_pidStart) return true;
+    closeTimeScaleCtl();
+
+    char path[128];
+    snprintf(path, sizeof(path), "/data/local/tmp/nexscope_ts_%d.ctl", pid);
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) {
+        errOut = std::string("failed to open ctl: ") + strerror(errno);
+        return false;
+    }
+    chmod(path, 0666);
+    if (ftruncate(fd, static_cast<off_t>(sizeof(TimeScaleCtl))) != 0) {
+        close(fd);
+        errOut = std::string("ftruncate ctl failed: ") + strerror(errno);
+        return false;
+    }
+    void* mem = mmap(nullptr, sizeof(TimeScaleCtl), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) {
+        errOut = std::string("mmap ctl failed: ") + strerror(errno);
+        return false;
+    }
+    auto* ctl = static_cast<TimeScaleCtl*>(mem);
+    if (ctl->magic != kTsCtlMagic || ctl->version != kTsCtlVersion) {
+        memset(ctl, 0, sizeof(TimeScaleCtl));
+        ctl->magic = kTsCtlMagic;
+        ctl->version = kTsCtlVersion;
+        ctl->hooks.store(0, std::memory_order_relaxed);
+        ctl->scale.store(1.0, std::memory_order_relaxed);
+        ctl->seq.store(1, std::memory_order_release);
+    }
+    g_tsCtl = ctl;
+    g_tsPid = pid;
+    g_tsPidStart = g_pidStart;
+    g_tsScale = ctl->scale.load(std::memory_order_relaxed);
+    return true;
+}
+
+#ifdef __aarch64__
+#ifndef NT_ARM_SYSTEM_CALL
+#define NT_ARM_SYSTEM_CALL 0x404
+#endif
+
+static bool ptraceGetRegs(int pid, struct user_pt_regs& regs) {
+    struct iovec iov{&regs, sizeof(regs)};
+    return ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void*>(NT_PRSTATUS), &iov) == 0;
+}
+
+static bool ptraceSetRegs(int pid, const struct user_pt_regs& regs) {
+    struct user_pt_regs copy = regs;
+    struct iovec iov{&copy, sizeof(copy)};
+    return ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void*>(NT_PRSTATUS), &iov) == 0;
+}
+
+static bool ptraceGetFpRegs(int pid, struct user_fpsimd_state& fp) {
+    struct iovec iov{&fp, sizeof(fp)};
+    return ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void*>(NT_FPREGSET), &iov) == 0;
+}
+
+static bool ptraceSetFpRegs(int pid, const struct user_fpsimd_state& fp) {
+    struct user_fpsimd_state copy = fp;
+    struct iovec iov{&copy, sizeof(copy)};
+    return ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void*>(NT_FPREGSET), &iov) == 0;
+}
+
+static void ptraceCancelSyscall(int pid) {
+    int sysno = -1;
+    struct iovec iov{&sysno, sizeof(sysno)};
+    ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void*>(NT_ARM_SYSTEM_CALL), &iov);
+}
+
+static bool ptraceRemoteCall(
+    int pid,
+    const struct user_pt_regs& savedRegs,
+    uint64_t fnAddr,
+    const uint64_t* args,
+    int argc,
+    uint64_t& retVal,
+    std::string& errOut) {
+    struct user_pt_regs callRegs = savedRegs;
+    for (int i = 0; i < argc && i < 6; ++i) callRegs.regs[i] = args[i];
+    callRegs.regs[30] = 0; // LR = 0 traps via SIGSEGV on return
+    callRegs.pc = fnAddr;
+    // Leave a 512-byte guard below the interrupted frame and 16-byte align for AAPCS64.
+    callRegs.sp = (savedRegs.sp - 512ULL) & ~0xFULL;
+    ptraceCancelSyscall(pid);
+
+    if (!ptraceSetRegs(pid, callRegs)) {
+        errOut = std::string("PTRACE_SETREGSET failed: ") + strerror(errno);
+        return false;
+    }
+    if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) != 0) {
+        errOut = std::string("PTRACE_CONT failed: ") + strerror(errno);
+        return false;
+    }
+
+    for (int tries = 0; tries < 64; ++tries) {
+        int status = 0;
+        pid_t w = waitpid(pid, &status, WUNTRACED);
+        if (w < 0) {
+            errOut = std::string("waitpid failed: ") + strerror(errno);
+            return false;
+        }
+        if (!WIFSTOPPED(status)) {
+            errOut = "target exited during remote call";
+            return false;
+        }
+        int sig = WSTOPSIG(status);
+        struct user_pt_regs cur{};
+        if (!ptraceGetRegs(pid, cur)) {
+            errOut = "PTRACE_GETREGSET after stop failed";
+            return false;
+        }
+        if (sig == SIGSEGV && cur.pc == 0) {
+            retVal = cur.regs[0];
+            return true;
+        }
+        if (sig == SIGSTOP || sig == SIGTRAP) {
+            if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) != 0) {
+                errOut = "PTRACE_CONT resume failed";
+                return false;
+            }
+            continue;
+        }
+        // Forward unrelated signal and keep waiting.
+        if (ptrace(PTRACE_CONT, pid, nullptr, reinterpret_cast<void*>(static_cast<uintptr_t>(sig))) != 0) {
+            errOut = "PTRACE_CONT signal forward failed";
+            return false;
+        }
+    }
+    errOut = "remote call did not return";
+    return false;
+}
+
+static bool injectSpeedLib(int pid, std::string& errOut) {
+    if (findModuleBase(pid, "libnexscope_speed.so") != 0) return true;
+    struct stat st{};
+    if (stat(kSpeedLibPath, &st) != 0) {
+        errOut = "libnexscope_speed.so not deployed";
+        return false;
+    }
+    uint64_t rMmap = resolveRemoteSym(pid, "libc.so", "mmap");
+    uint64_t rMunmap = resolveRemoteSym(pid, "libc.so", "munmap");
+    uint64_t rDlopen = resolveRemoteSym(pid, "libdl.so", "dlopen");
+    uint64_t rDlerror = resolveRemoteSym(pid, "libdl.so", "dlerror");
+    if (!rMmap || !rMunmap || !rDlopen) {
+        errOut = "failed to resolve remote libc/libdl symbols";
+        return false;
+    }
+
+    if (ptrace(PTRACE_ATTACH, pid, nullptr, nullptr) != 0) {
+        errOut = std::string("PTRACE_ATTACH failed: ") + strerror(errno);
+        return false;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, WUNTRACED) < 0 || !WIFSTOPPED(status)) {
+        ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+        errOut = "waitpid after attach failed";
+        return false;
+    }
+
+    struct user_pt_regs savedRegs{};
+    struct user_fpsimd_state savedFp{};
+    bool hasFp = false;
+    bool ok = false;
+    uint64_t remoteBuf = 0;
+    if (!ptraceGetRegs(pid, savedRegs)) {
+        errOut = "PTRACE_GETREGSET failed";
+    } else {
+        hasFp = ptraceGetFpRegs(pid, savedFp);
+        uint64_t mmapArgs[6] = {
+            0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+            static_cast<uint64_t>(-1), 0
+        };
+        if (ptraceRemoteCall(pid, savedRegs, rMmap, mmapArgs, 6, remoteBuf, errOut)) {
+            if (remoteBuf == 0 || remoteBuf == static_cast<uint64_t>(-1)) {
+                errOut = "remote mmap returned MAP_FAILED";
+            } else {
+                size_t pathLen = strlen(kSpeedLibPath) + 1;
+                if (!writeMem(pid, remoteBuf, kSpeedLibPath, pathLen)) {
+                    errOut = "failed to write library path to target";
+                } else {
+                    uint64_t dlArgs[2] = {remoteBuf, RTLD_NOW | RTLD_LOCAL};
+                    uint64_t dlHandle = 0;
+                    if (ptraceRemoteCall(pid, savedRegs, rDlopen, dlArgs, 2, dlHandle, errOut)) {
+                        if (dlHandle != 0) {
+                            ok = true;
+                        } else {
+                            errOut = "remote dlopen returned null";
+                            if (rDlerror) {
+                                uint64_t errPtr = 0;
+                                std::string dummy;
+                                if (ptraceRemoteCall(pid, savedRegs, rDlerror, nullptr, 0, errPtr, dummy) && errPtr != 0) {
+                                    char msg[192] = {0};
+                                    if (readMem(pid, errPtr, msg, sizeof(msg) - 1) && msg[0]) {
+                                        errOut = std::string("dlopen: ") + msg;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                uint64_t unmapArgs[2] = {remoteBuf, 4096};
+                uint64_t unmapRet = 0;
+                std::string dummy;
+                ptraceRemoteCall(pid, savedRegs, rMunmap, unmapArgs, 2, unmapRet, dummy);
+            }
+        }
+        if (hasFp) ptraceSetFpRegs(pid, savedFp);
+        ptraceSetRegs(pid, savedRegs);
+    }
+    ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+    return ok;
+}
+#else
+static bool injectSpeedLib(int /*pid*/, std::string& errOut) {
+    errOut = "timescale injection is only supported on arm64";
+    return false;
+}
+#endif
+
+static bool applyTimeScale(double scale, std::string& infoOut, std::string& errOut) {
+    if (!targetAlive()) {
+        errOut = "target process changed — reattach";
+        return false;
+    }
+    if (!std::isfinite(scale) || scale < 0.1 || scale > 10.0) {
+        errOut = "scale out of range (0.1..10.0)";
+        return false;
+    }
+    bool alreadyLoaded = (findModuleBase(g_pid, "libnexscope_speed.so") != 0);
+    if (!alreadyLoaded && std::fabs(scale - 1.0) < 1e-4) {
+        g_tsScale = 1.0;
+        infoOut = "1.0 hooks=0";
+        return true;
+    }
+    if (!ensureTimeScaleCtl(g_pid, errOut)) return false;
+    if (!alreadyLoaded) {
+        if (!injectSpeedLib(g_pid, errOut)) return false;
+    }
+    g_tsCtl->scale.store(scale, std::memory_order_relaxed);
+    g_tsCtl->seq.fetch_add(1, std::memory_order_release);
+    g_tsScale = scale;
+    uint32_t hooks = g_tsCtl->hooks.load(std::memory_order_acquire);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.1f hooks=%u", scale, hooks);
+    infoOut = buf;
+    return true;
+}
+
 int main() {
     setvbuf(stdout,nullptr,_IOLBF,0);
     std::thread freezer(freezeLoop);
@@ -486,7 +807,8 @@ int main() {
             int pid=atoi(tok[1].c_str());
             std::string name=procName(pid);
             if (name.empty()) err("no such process");
-            else { closeMem(); g_pid=pid; g_pidStart=procStartTime(pid);
+            else { closeMem(); if (g_pid!=pid) closeTimeScaleCtl();
+                   g_pid=pid; g_pidStart=procStartTime(pid);
                    g_hits.clear(); g_hitsVersion++;
                    ok(std::to_string(pid)+" "+name); }
         }
@@ -988,9 +1310,27 @@ int main() {
             }
             ok(std::to_string(done));
         }
+        else if (cmd=="timescale" && tok.size()>=2) {
+            char* end = nullptr;
+            double sc = strtod(tok[1].c_str(), &end);
+            if (end == tok[1].c_str()) err("bad scale");
+            else {
+                std::string info, emsg;
+                if (applyTimeScale(sc, info, emsg)) ok(info);
+                else err(emsg);
+            }
+        }
+        else if (cmd=="timescalestatus") {
+            bool active = targetAlive() && findModuleBase(g_pid, "libnexscope_speed.so") != 0;
+            uint32_t hooks = (active && g_tsCtl) ? g_tsCtl->hooks.load(std::memory_order_acquire) : 0;
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%d %.1f %u", active ? 1 : 0, active ? g_tsScale : 1.0, hooks);
+            ok(buf);
+        }
         else err("unknown command");
         endResp();
     }
+    closeTimeScaleCtl();
     g_run=false;
     freezer.join();
     return 0;

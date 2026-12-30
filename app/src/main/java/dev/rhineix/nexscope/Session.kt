@@ -3,6 +3,7 @@ package dev.rhineix.nexscope
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -90,6 +91,11 @@ object Session {
     var testOriginal by mutableStateOf<String?>(null)
     val saved = mutableStateListOf<SavedEntry>()
     var overlayRunning by mutableStateOf(false)
+    var timeScaleEnabled by mutableStateOf(false)
+    var timeScale by mutableFloatStateOf(Prefs.DEFAULT_TIME_SCALE)
+    var timeScaleHooks by mutableStateOf(0)
+    var timeScaleNote by mutableStateOf("")
+    const val timeScaleBackendReady = true
     /** Stack of reversible writes (most recent last), capped at 20. */
     val undoStack = mutableStateListOf<UndoEntry>()
     var scriptOutput by mutableStateOf("")
@@ -106,6 +112,7 @@ object Session {
             region = prefs.defaultRegion
             scanType = type
         }
+        timeScale = Prefs.clampTimeScale(prefs.timeScale)
     }
 
     fun loadSaved(prefs: Prefs) {
@@ -254,6 +261,9 @@ class Actions(private val ctx: Context) {
         Session.selected = null
         Session.addressMode = false
         Session.frozen.clear()
+        Session.timeScaleEnabled = false
+        Session.timeScaleHooks = 0
+        Session.timeScaleNote = ""
         Session.testAddr = null
         Session.testOriginal = null
         Session.status = "Attached to ${Session.procName} (pid ${pi.pid})"
@@ -751,6 +761,71 @@ class Actions(private val ctx: Context) {
         if (Session.connected) engine.async("freezeinterval ${prefs.freezeMs}") { _, _ -> }
     }
 
+    private var timeScaleInFlight = false
+    private var pendingTimeScale: Pair<Boolean, Float>? = null
+
+    /**
+     * Toggle or update the in-process ARM64 time scale multiplier.
+     * Coalesces rapid slider drags so only the latest target scale is dispatched.
+     */
+    fun setTimeScale(enabled: Boolean, scale: Float = Session.timeScale) {
+        val clamped = Prefs.clampTimeScale(scale)
+        Session.timeScale = clamped
+        prefs.updateTimeScale(clamped)
+
+        if (enabled && Session.pid < 0) {
+            Session.timeScaleEnabled = false
+            Session.timeScaleNote = "Select a process first"
+            Session.status = "Select a process before enabling time scale"
+            return
+        }
+
+        Session.timeScaleEnabled = enabled
+        if (Session.pid < 0) {
+            Session.timeScaleHooks = 0
+            Session.timeScaleNote = ""
+            return
+        }
+
+        if (timeScaleInFlight) {
+            pendingTimeScale = enabled to clamped
+            return
+        }
+        dispatchTimeScale(enabled, clamped)
+    }
+
+    private fun dispatchTimeScale(enabled: Boolean, scale: Float) {
+        timeScaleInFlight = true
+        val effective = if (enabled) Prefs.formatTimeScale(scale) else "1.0"
+        engine.async("timescale $effective") { r, e ->
+            timeScaleInFlight = false
+            if (Engine.isOk(r)) {
+                Session.connected = true
+                val hdr = r.firstOrNull().orEmpty()
+                val hooks = hdr.substringAfter("hooks=", "").trim().toIntOrNull() ?: Session.timeScaleHooks
+                Session.timeScaleHooks = hooks
+                Session.timeScaleNote = if (enabled) {
+                    if (hooks > 0) "Active · $hooks hooks" else "Active · injected"
+                } else ""
+                Session.status = if (enabled) {
+                    "Time scale ${Prefs.formatTimeScale(scale)}× ($hooks hooks)"
+                } else {
+                    "Time scale off (1.0×)"
+                }
+            } else {
+                val msg = Engine.errOf(r, e)
+                if (enabled) Session.timeScaleEnabled = false
+                Session.timeScaleNote = msg
+                Session.status = "Time scale error: $msg"
+            }
+            val next = pendingTimeScale
+            pendingTimeScale = null
+            if (next != null) {
+                dispatchTimeScale(next.first, next.second)
+            }
+        }
+    }
+
     /**
      * Small script console: one command per line, run sequentially against
      * the helper. Lines: read/write/freeze/unfreeze 0xADDR type [value] [key],
@@ -785,7 +860,7 @@ class Actions(private val ctx: Context) {
                         .postDelayed({ step(i + 1) }, ms)
                 }
                 "read", "write", "freeze", "unfreeze", "count", "results",
-                "search", "refine" -> {
+                "search", "refine", "timescale", "timescalestatus" -> {
                     val cmd = when (tok[0]) {
                         "search" -> {
                             // search type region mode [value] [extra]

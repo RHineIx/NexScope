@@ -23,8 +23,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // CI passes these from the release tag; defaults match v2.6.1.
-        versionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toInt() ?: 20601
-        versionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "2.6.1"
+        versionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toInt() ?: 20700
+        versionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "2.7.0"
         ndk { abiFilters.add("arm64-v8a") }
     }
 
@@ -84,12 +84,31 @@ val buildHelper = tasks.register<Exec>("buildHelper") {
     inputs.file(rootProject.file("helper/nexscope_helper.cpp"))
     outputs.file(layout.projectDirectory.file("src/main/assets/nexscope-helper"))
     commandLine(
-        clang, "-O2", "-std=c++17", "-static-libstdc++", "-s",
+        clang, "-O2", "-std=c++17", "-static-libstdc++", "-ldl", "-s",
         "-o", layout.projectDirectory.file("src/main/assets/nexscope-helper").asFile.absolutePath,
         rootProject.file("helper/nexscope_helper.cpp").absolutePath,
     )
 }
-tasks.named("preBuild") { dependsOn(buildHelper) }
+
+// In-process ARM64 time-scale hook library: compiled from helper/nexscope_speed.cpp into assets.
+val buildSpeedLib = tasks.register<Exec>("buildSpeedLib") {
+    val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+        ?: "${System.getProperty("user.home")}/Android/Sdk"
+    val ndkRoot = File(sdk, "ndk")
+    val ndkDir = File(ndkRoot, "28.2.13676358").takeIf { it.isDirectory }
+        ?: ndkRoot.listFiles()?.filter { it.isDirectory }?.maxByOrNull { it.name }
+        ?: error("No Android NDK found under $ndkRoot — install ndk;28.2.13676358")
+    val clang = "${ndkDir.absolutePath}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+    inputs.file(rootProject.file("helper/nexscope_speed.cpp"))
+    outputs.file(layout.projectDirectory.file("src/main/assets/libnexscope_speed.so"))
+    commandLine(
+        clang, "-O2", "-std=c++17", "-shared", "-fPIC", "-static-libstdc++",
+        "-Wl,-soname,libnexscope_speed.so", "-ldl", "-s",
+        "-o", layout.projectDirectory.file("src/main/assets/libnexscope_speed.so").asFile.absolutePath,
+        rootProject.file("helper/nexscope_speed.cpp").absolutePath,
+    )
+}
+tasks.named("preBuild") { dependsOn(buildHelper, buildSpeedLib) }
 
 dependencies {
     val coui = "2.3.0"

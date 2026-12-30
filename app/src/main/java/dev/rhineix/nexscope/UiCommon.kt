@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,6 +24,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -240,6 +243,10 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                 ?.ifBlank { null } ?: Session.procName
         )
     }
+    var pointerText by remember { mutableStateOf<String?>(null) }
+    var chainRows by remember { mutableStateOf<List<List<String>>>(emptyList()) }
+    var chainDepth by remember { mutableStateOf(3) }
+    val listState = rememberLazyListState()
 
     fun buzz() { if (prefs.haptics) haptic(CouiHapticEffect.Switch) }
     fun dismissKeyboard() { focusManager.clearFocus() }
@@ -255,12 +262,16 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
         }
     }
 
-    Column(
-        modifier.clickable(
+    LazyColumn(
+        state = listState,
+        modifier = modifier.clickable(
             interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
             indication = null,
-        ) { dismissKeyboard() }
+        ) { dismissKeyboard() },
+        contentPadding = PaddingValues(bottom = 10.dp),
     ) {
+        item(key = "search_controls") {
+        Column(Modifier.fillMaxWidth()) {
         // Collapsed controls summary: "i32 · game · Exact" — tap to expand.
         Row(
             Modifier.fillMaxWidth()
@@ -527,15 +538,200 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                 )
             }
         }
+        }
+        }
         if (Session.results.isNotEmpty() || !compact) {
-            Spacer(Modifier.height(8.dp))
-            ResultsList(
-                actions, prefs, compact,
-                if (fillResults) Modifier.weight(1f) else Modifier.heightIn(max = 300.dp),
-                fill = fillResults,
-            )
+            if (Session.count > 0) {
+                item(key = "results_header") {
+                    Column(Modifier.fillMaxWidth()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            buildString {
+                                append("${Session.count} results")
+                                if (Session.matchValue != null && Session.matchingCount >= 0)
+                                    append(" · ${Session.matchingCount} still = ${Session.matchValue}")
+                                if (Session.unreadableCount > 0)
+                                    append(" · ${Session.unreadableCount} unreadable")
+                                if (Session.count > Session.results.size)
+                                    append(" · showing first ${Session.results.size}")
+                            },
+                            style = COUITheme.textStyles.bodyS,
+                            color = COUITheme.colorScheme.labelSecondary,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
+            } else {
+                item(key = "results_spacer") { Spacer(Modifier.height(8.dp)) }
+            }
+            items(Session.results, key = { "res_${it.addr}" }) { row ->
+                val isSel = Session.selected?.addr == row.addr
+                val frozen = row.addr in Session.frozen
+                val matching = Session.matchValue != null && row.value == Session.matchValue
+                Box(
+                    Modifier.fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            when {
+                                isSel -> COUITheme.colorScheme.primary.copy(alpha = 0.20f)
+                                matching -> COUITheme.colorScheme.primary.copy(alpha = 0.10f)
+                                else -> COUITheme.colorScheme.container12
+                            }
+                        )
+                        .then(
+                            if (isSel) Modifier.border(
+                                1.5.dp, COUITheme.colorScheme.primary,
+                                RoundedCornerShape(16.dp),
+                            ) else Modifier
+                        )
+                        .clickable(enabled = row.value != "unreadable") { Session.selected = row }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (frozen) {
+                            Box(
+                                Modifier.size(26.dp).clip(CircleShape)
+                                    .background(COUITheme.colorScheme.orange.copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    COUIIcons.Lock, contentDescription = "Frozen",
+                                    tint = COUITheme.colorScheme.orange,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                row.value,
+                                style = COUITheme.textStyles.bodyM.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                ),
+                                color = when {
+                                    matching -> COUITheme.colorScheme.primary
+                                    row.value == "unreadable" ->
+                                        COUITheme.colorScheme.labelSecondary
+                                    else -> COUITheme.colorScheme.labelPrimary
+                                },
+                                maxLines = 1,
+                            )
+                            Text(
+                                "0x${row.addr}",
+                                style = COUITheme.textStyles.bodyXS.copy(
+                                    fontFamily = FontFamily.Monospace
+                                ),
+                                color = COUITheme.colorScheme.labelSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                        val regionLabel = row.region.substringAfterLast('/') +
+                            if (row.key != "0") " · XOR" else ""
+                        if (regionLabel.isNotBlank()) {
+                            Text(
+                                regionLabel,
+                                style = COUITheme.textStyles.bodyXS,
+                                color = COUITheme.colorScheme.labelSecondary,
+                                maxLines = 1,
+                                modifier = Modifier.clip(CircleShape)
+                                    .background(COUITheme.colorScheme.container12)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (Session.selected != null) {
+                item(key = "pointer_actions") {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        NexTextButton(text = "Pointer scan", small = true, onClick = {
+                            actions.pointerScan(Session.selected!!.addr) { lines ->
+                                pointerText = lines.take(60).joinToString("\n")
+                                    .ifEmpty { "No pointer candidates" }
+                            }
+                        })
+                        NexTextButton(text = "Chain scan", small = true, onClick = {
+                            actions.ptrChainScan(Session.selected!!.addr, chainDepth) { rows ->
+                                chainRows = rows
+                                pointerText = if (rows.isEmpty()) "No pointer chains found" else null
+                            }
+                        })
+                        listOf(2, 3, 4).forEach { d ->
+                            NexChip(selected = chainDepth == d, label = "D$d") { chainDepth = d }
+                        }
+                    }
+                }
+            }
+            itemsIndexed(chainRows.take(30), key = { idx, _ -> "chain_$idx" }) { _, row ->
+                val addr = row.getOrElse(0) { "" }
+                val offs = row.getOrElse(1) { "" }
+                val modRef = row.getOrElse(3) { "" }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 6.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(COUITheme.colorScheme.container12)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            (if (modRef.isNotEmpty()) modRef.substringAfterLast('/')
+                             else "0x$addr") + " → " +
+                                offs.split(",").joinToString(" → ") { "+0x$it" },
+                            style = COUITheme.textStyles.bodyXS.copy(
+                                fontFamily = FontFamily.Monospace),
+                            color = COUITheme.colorScheme.labelPrimary, maxLines = 2,
+                        )
+                        Text(
+                            row.getOrElse(2) { "" },
+                            style = COUITheme.textStyles.bodyXS,
+                            color = COUITheme.colorScheme.labelSecondary, maxLines = 1,
+                        )
+                    }
+                    if (modRef.isNotEmpty()) {
+                        NexTextButton(text = "Save chain", small = true, onClick = {
+                            val cut = modRef.lastIndexOf("+0x")
+                            val module = modRef.substring(0, cut)
+                            val modOff = modRef.substring(cut + 3)
+                            val sel = Session.selected
+                            Session.saved.add(
+                                SavedEntry(
+                                    addr = sel?.addr ?: addr, type = Session.scanType,
+                                    value = sel?.value ?: "", proc = Session.procName,
+                                    key = sel?.key ?: "0",
+                                    label = "Chain ${module.substringAfterLast('/')}",
+                                    pkg = Session.procPkg, module = module,
+                                    moduleOffset = modOff, chain = offs,
+                                )
+                            )
+                            Session.storeSaved(prefs)
+                            Session.status = "Pointer chain saved — it re-resolves after restart"
+                        })
+                    }
+                }
+            }
+            pointerText?.let { txt ->
+                item(key = "pointer_text") {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(
+                            txt,
+                            style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
+                            color = COUITheme.colorScheme.labelSecondary,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                        NexTextButton(text = "Copy pointer results", small = true, onClick = { copyText(ctx, "pointers", txt) })
+                    }
+                }
+            }
         }
         Session.selected?.let { sel ->
+            item(key = "selected_editor") {
+            Column(Modifier.fillMaxWidth()) {
             Spacer(Modifier.height(10.dp))
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
@@ -665,6 +861,8 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                     color = COUITheme.colorScheme.labelSecondary,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+            }
+            }
             }
             }
         }

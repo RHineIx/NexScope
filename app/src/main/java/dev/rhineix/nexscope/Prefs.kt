@@ -19,7 +19,7 @@ class Prefs private constructor(ctx: Context) {
 
     var themeMode by mutableIntStateOf(sp.getInt("themeMode", 2)) // 0 system 1 light 2 dark
         private set
-    var accent by mutableIntStateOf(sp.getInt("accent", 0)) // 0 = COUI blue, 1..7 Monet seeds
+    var accent by mutableIntStateOf(sp.getInt("accent", 0).coerceIn(0, accentSeeds.lastIndex)) // 0 = COUI blue, 1..15 Monet seeds
         private set
     // v2.0.2: a low stored opacity made the panel unreadable over wallpaper;
     // reset anything under 0.9 to the 0.97 default once.
@@ -106,9 +106,11 @@ class Prefs private constructor(ctx: Context) {
         private set
     var bubbleY by mutableIntStateOf(sp.getInt("bubbleY", 300))
         private set
+    var timeScale by mutableFloatStateOf(clampTimeScale(sp.getFloat("timeScale", DEFAULT_TIME_SCALE)))
+        private set
 
     fun updateThemeMode(v: Int) { themeMode = v; sp.edit().putInt("themeMode", v).apply() }
-    fun updateAccent(v: Int) { accent = v; sp.edit().putInt("accent", v).apply() }
+    fun updateAccent(v: Int) { val c = v.coerceIn(0, accentSeeds.lastIndex); accent = c; sp.edit().putInt("accent", c).apply() }
     fun updatePanelOpacity(v: Float) {
         panelOpacity = v.coerceIn(0.6f, 1f)
         sp.edit().putFloat("panelOpacity", panelOpacity).apply()
@@ -156,6 +158,12 @@ class Prefs private constructor(ctx: Context) {
     fun updateBubblePos(x: Int, y: Int) {
         bubbleX = x; bubbleY = y
         sp.edit().putInt("bubbleX", x).putInt("bubbleY", y).apply()
+    }
+
+    fun updateTimeScale(v: Float) {
+        val clamped = clampTimeScale(v)
+        timeScale = clamped
+        sp.edit().putFloat("timeScale", clamped).apply()
     }
 
     fun updateAutoReattach(v: Boolean) { autoReattach = v; sp.edit().putBoolean("autoReattach", v).apply() }
@@ -224,7 +232,7 @@ class Prefs private constructor(ctx: Context) {
     /** Re-read every field from storage (after a settings import). */
     fun reload() {
         themeMode = sp.getInt("themeMode", 2)
-        accent = sp.getInt("accent", 0)
+        accent = sp.getInt("accent", 0).coerceIn(0, accentSeeds.lastIndex)
         panelOpacity = sp.getFloat("panelOpacity", 0.97f)
         panelWidth = sp.getInt("panelWidth", 360)
         bubbleSize = sp.getInt("bubbleSize", 56)
@@ -257,6 +265,7 @@ class Prefs private constructor(ctx: Context) {
         autoReattach = sp.getBoolean("autoReattach", true)
         bubbleX = sp.getInt("bubbleX", 24)
         bubbleY = sp.getInt("bubbleY", 300)
+        timeScale = clampTimeScale(sp.getFloat("timeScale", DEFAULT_TIME_SCALE))
     }
 
     fun savedRaw(): String = sp.getString("saved", "") ?: ""
@@ -286,6 +295,20 @@ class Prefs private constructor(ctx: Context) {
         val darkStyleNames = listOf("Enhanced", "Medium", "Gentle")
         val bubbleShapeNames = listOf("Circle", "Squircle", "Rounded square")
         val startTabNames = listOf("Search", "Saved", "Script", "Quick")
+        const val MIN_TIME_SCALE = 0.1f
+        const val MAX_TIME_SCALE = 10.0f
+        const val DEFAULT_TIME_SCALE = 2.0f
+        const val TIME_SCALE_STEP = 0.5f
+        val timeScalePresets = listOf(0.5f, 1.0f, 2.0f, 3.0f, 5.0f, 10.0f)
+
+        fun clampTimeScale(v: Float): Float {
+            if (!v.isFinite()) return DEFAULT_TIME_SCALE
+            val clamped = v.coerceIn(MIN_TIME_SCALE, MAX_TIME_SCALE)
+            return kotlin.math.round(clamped * 10f) / 10f
+        }
+
+        fun formatTimeScale(v: Float): String =
+            String.format(java.util.Locale.US, "%.1f", clampTimeScale(v))
     }
 }
 
@@ -300,8 +323,8 @@ fun Prefs.themeController(): ThemeController {
     return ThemeController(
         mode,
         keyColor = seed,
-        colorSpec = if (colorSpec == 1) ThemeColorSpec.Spec2025 else ThemeColorSpec.Spec2021,
+        colorSpec = ThemeColorSpec.Spec2025,
         paletteStyle = ThemePaletteStyle.entries.getOrElse(paletteStyle) { ThemePaletteStyle.TonalSpot },
-        darkStyle = DarkStyle.entries.getOrElse(darkStyle) { DarkStyle.Enhanced },
+        darkStyle = DarkStyle.Enhanced,
     )
 }

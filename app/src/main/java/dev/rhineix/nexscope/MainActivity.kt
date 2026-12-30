@@ -85,7 +85,29 @@ import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.Settings
 import io.github.suqi8.coui.kmp.icon.extended.Theme
 import io.github.suqi8.coui.kmp.icon.extended.GridView
+import androidx.compose.ui.graphics.lerp
+import android.graphics.Color as AndroidColor
+import androidx.compose.ui.graphics.toArgb
+import io.github.suqi8.coui.kmp.basic.ExpandableGroupArrow
+import io.github.suqi8.coui.kmp.basic.ExpandableGroupContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.luminance
+import io.github.suqi8.coui.kmp.anim.COUIEaseEasing
+import io.github.suqi8.coui.kmp.anim.folmeSpring
+import io.github.suqi8.coui.kmp.utils.CouiHapticEffect
+import io.github.suqi8.coui.kmp.utils.rememberCouiHaptic
 import io.github.suqi8.coui.kmp.icon.extended.Edit
+import io.github.suqi8.coui.kmp.squircle.SquircleShape
 import io.github.suqi8.coui.kmp.icon.extended.ListView
 import io.github.suqi8.coui.kmp.icon.extended.Sort
 import io.github.suqi8.coui.kmp.icon.extended.Location
@@ -235,32 +257,7 @@ private fun App(actions: Actions, prefs: Prefs, startOverlay: () -> Unit, stopOv
                 } else {
                     null
                 },
-                navigationIcon = {
-                    Box(
-                        Modifier.size(38.dp).clip(CircleShape)
-                            .background(Color(0xFF081426))
-                            .border(1.dp, Color(0xFF2EA6FF).copy(alpha = 0.5f), CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Image(
-                            painterResource(R.drawable.ic_nexscope_mark),
-                            contentDescription = null,
-                            modifier = Modifier.size(23.dp),
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { actions.connect() },
-                        minWidth = 40.dp, minHeight = 40.dp,
-                    ) {
-                        Icon(
-                            COUIIcons.Refresh, contentDescription = "Reconnect root helper",
-                            tint = colors.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                },
+
             )
         },
         bottomBar = {
@@ -332,59 +329,218 @@ private fun HomeScreen(
             .padding(horizontal = 16.dp),
     ) {
         Spacer(Modifier.height(topPad))
-        // Hero: identity card in the app icon's own colors (dark navy +
-        // chip blue), independent of the Monet theme.
+        // Hero: Re-architected COUI 17 fluid-mesh status card with HSV analogous
+        // Monet palette, dual-period ambient light orbs, glass rim highlight,
+        // live pulsing status pill, and spring-animated Reconnect action.
+        val heroColors = COUITheme.colorScheme
+        val heroHaptic = rememberCouiHaptic()
+        val heroShape = SquircleShape(28.dp)
+        val opaquePrimary = heroColors.primary.copy(alpha = 1f)
+        val baseAccent = if (Session.connected) opaquePrimary else lerp(opaquePrimary, heroColors.orange, 0.42f)
+        val analogAccent = remember(baseAccent) {
+            val hsv = FloatArray(3)
+            AndroidColor.colorToHSV(baseAccent.toArgb(), hsv)
+            hsv[0] = (hsv[0] + 34f) % 360f
+            hsv[1] = (hsv[1] * 0.92f).coerceIn(0.35f, 0.95f)
+            hsv[2] = (hsv[2] * 1.05f).coerceIn(0.45f, 0.96f)
+            Color(AndroidColor.HSVToColor(hsv))
+        }
+        val deepBase by animateColorAsState(
+            targetValue = lerp(Color(0xFF0A0D16), baseAccent, 0.30f),
+            animationSpec = tween(460, easing = COUIEaseEasing),
+            label = "heroDeepBase",
+        )
+        val midBase by animateColorAsState(
+            targetValue = lerp(Color(0xFF101628), baseAccent, 0.64f),
+            animationSpec = tween(460, easing = COUIEaseEasing),
+            label = "heroMidBase",
+        )
+        val orbPrimary by animateColorAsState(
+            targetValue = lerp(baseAccent, Color.White, 0.22f),
+            animationSpec = tween(460, easing = COUIEaseEasing),
+            label = "heroOrbPrimary",
+        )
+        val orbAnalog by animateColorAsState(
+            targetValue = lerp(analogAccent, Color.White, 0.14f),
+            animationSpec = tween(460, easing = COUIEaseEasing),
+            label = "heroOrbAnalog",
+        )
+        val infinite = rememberInfiniteTransition(label = "heroFluid")
+        val waveA by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(7500, easing = COUIEaseEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "waveA",
+        )
+        val waveB by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(10500, easing = COUIEaseEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "waveB",
+        )
+        val pulse by infinite.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1800, easing = COUIEaseEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "statusPulse",
+        )
+        var refreshSpins by remember { mutableStateOf(0) }
+        val refreshAngle by animateFloatAsState(
+            targetValue = refreshSpins * 360f,
+            animationSpec = folmeSpring(damping = 0.82f, response = 0.52f),
+            label = "refreshSpin",
+        )
         Box(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
-                .background(
-                    Brush.linearGradient(
-                        listOf(Color(0xFF081426), Color(0xFF0A3D91), Color(0xFF0B84FF))
+            Modifier.fillMaxWidth()
+                .clip(heroShape)
+                .drawBehind {
+                    // Layer 1: deep diagonal Monet foundation
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(deepBase, midBase, lerp(deepBase, orbAnalog, 0.45f)),
+                            start = Offset(0f, 0f),
+                            end = Offset(size.width, size.height),
+                        )
                     )
+                    // Layer 2: primary luminous fluid orb (top-right drift)
+                    val c1 = Offset(
+                        x = size.width * (0.76f + 0.14f * waveA),
+                        y = size.height * (0.14f + 0.22f * waveB),
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(orbPrimary.copy(alpha = 0.52f), orbPrimary.copy(alpha = 0.14f), Color.Transparent),
+                            center = c1,
+                            radius = size.width * 0.68f,
+                        ),
+                        radius = size.width * 0.68f,
+                        center = c1,
+                    )
+                    // Layer 3: analogous hue-shifted mesh orb (bottom-left drift)
+                    val c2 = Offset(
+                        x = size.width * (0.14f + 0.18f * (1f - waveA)),
+                        y = size.height * (0.92f - 0.20f * waveB),
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(orbAnalog.copy(alpha = 0.42f), Color.Transparent),
+                            center = c2,
+                            radius = size.width * 0.58f,
+                        ),
+                        radius = size.width * 0.58f,
+                        center = c2,
+                    )
+                    // Layer 4: subtle top-left specular glass sheen
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.16f),
+                                Color.White.copy(alpha = 0.03f),
+                                Color.Transparent,
+                            ),
+                            start = Offset(0f, 0f),
+                            end = Offset(size.width * 0.65f, size.height * 0.55f),
+                        )
+                    )
+                }
+                .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.34f),
+                            Color.White.copy(alpha = 0.10f),
+                            Color.White.copy(alpha = 0.20f),
+                        )
+                    ),
+                    shape = heroShape,
                 )
                 .padding(18.dp),
         ) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
-                        Modifier.size(56.dp).clip(CircleShape)
-                            .background(Color(0xFF050B18))
-                            .border(1.5.dp, Color(0xFF2EA6FF).copy(alpha = 0.55f), CircleShape),
+                        Modifier.size(52.dp)
+                            .clip(SquircleShape(16.dp))
+                            .background(Color.Black.copy(alpha = 0.26f))
+                            .border(1.dp, Color.White.copy(alpha = 0.28f), SquircleShape(16.dp)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Image(
                             painterResource(R.drawable.ic_nexscope_mark),
                             contentDescription = null,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(32.dp),
                         )
                     }
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             "NexScope",
-                            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.Bold),
+                            style = COUITheme.textStyles.headlineS.copy(fontWeight = FontWeight.Bold),
                             color = Color.White,
                         )
                         Text(
-                            "Rooted memory editor · v${appVersion(ctx)}",
+                            "Rooted memory editor",
                             style = COUITheme.textStyles.bodyS,
-                            color = Color.White.copy(alpha = 0.85f),
+                            color = Color.White.copy(alpha = 0.82f),
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            "v${appVersion(ctx)}",
+                            style = COUITheme.textStyles.bodyXS.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White.copy(alpha = 0.92f),
                         )
                     }
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color.White.copy(alpha = 0.14f))
+                )
+                Spacer(Modifier.height(14.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val dotColor = if (Session.connected) heroColors.green else heroColors.orange
                     Row(
                         Modifier.clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.22f))
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                            .background(Color.Black.copy(alpha = 0.24f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            if (Session.connected) COUIIcons.Ok else COUIIcons.Info,
-                            contentDescription = null, tint = Color.White,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(Modifier.width(5.dp))
+                        Box(
+                            Modifier.size(12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier.size(12.dp)
+                                    .scale(0.75f + 0.35f * pulse)
+                                    .clip(CircleShape)
+                                    .background(dotColor.copy(alpha = 0.38f * (1.25f - pulse)))
+                            )
+                            Box(
+                                Modifier.size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             if (Session.connected) "Root connected" else "Root not connected",
                             style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.SemiBold),
@@ -392,8 +548,32 @@ private fun HomeScreen(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    NexTextButton(text = "Reconnect", small = true,
-                        onClick = { actions.connect() })
+                    Row(
+                        Modifier.clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                            .clickable {
+                                refreshSpins += 1
+                                heroHaptic(CouiHapticEffect.Switch)
+                                actions.connect()
+                                toast(ctx, "Refreshing root helper…")
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            COUIIcons.Refresh,
+                            contentDescription = "Reconnect root helper",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp).rotate(refreshAngle),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Reconnect",
+                            style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                        )
+                    }
                 }
             }
         }
@@ -600,55 +780,97 @@ private fun PrefIcon(icon: androidx.compose.ui.graphics.vector.ImageVector) {
     }
 }
 
-/** Monet seed picker: COUI Blue (Monet off) plus seed swatches. */
+/** Collapsible Monet seed picker using COUI ExpandableGroupArrow/Content with full 16-color FlowRow. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AccentSwatches(prefs: Prefs) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    var expanded by remember { mutableStateOf(false) }
+    val haptic = rememberCouiHaptic()
+    val colors = COUITheme.colorScheme
+    val activeColor = Prefs.accentSeeds.getOrNull(prefs.accent) ?: Color(0xFF0080FF)
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable {
+                    expanded = !expanded
+                    haptic(CouiHapticEffect.Switch)
+                }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             PrefIcon(COUIIcons.ThemeFill)
             Spacer(Modifier.width(12.dp))
-            Column {
+            Column(Modifier.weight(1f)) {
                 Text(
                     "Monet seed color",
                     style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
-                    color = COUITheme.colorScheme.labelPrimary,
+                    color = colors.labelPrimary,
                 )
                 Text(
                     if (prefs.accent == 0) "COUI Blue · Monet off"
-                    else Prefs.accentNames.getOrElse(prefs.accent) { "Monet" },
+                    else "${Prefs.accentNames.getOrElse(prefs.accent) { "Blue" }} · Monet active",
                     style = COUITheme.textStyles.bodyS,
-                    color = COUITheme.colorScheme.labelSecondary,
+                    color = colors.labelSecondary,
                 )
             }
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(activeColor)
+                    .border(1.5.dp, colors.outline.copy(alpha = 0.45f), CircleShape),
+            )
+            Spacer(Modifier.width(10.dp))
+            ExpandableGroupArrow(expanded = expanded)
         }
-        Spacer(Modifier.height(14.dp))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Prefs.accentSeeds.forEachIndexed { i, seed ->
-                val color = seed ?: Color(0xFF0080FF)
-                val selected = prefs.accent == i
-                Box(
-                    Modifier.size(38.dp).clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(color, color.copy(alpha = 0.65f))
+        ExpandableGroupContent(expanded = expanded) {
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Prefs.accentSeeds.forEachIndexed { i, seed ->
+                    val color = seed ?: Color(0xFF0080FF)
+                    val selected = prefs.accent == i
+                    val swatchScale by animateFloatAsState(
+                        targetValue = if (selected) 1.06f else 1f,
+                        animationSpec = folmeSpring(damping = 0.75f, response = 0.28f),
+                        label = "swatchScale$i",
+                    )
+                    val checkTint = if (color.luminance() > 0.52f) Color(0xFF101318) else Color.White
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .scale(swatchScale)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(color, lerp(color, Color.Black, 0.16f))
+                                )
                             )
-                        )
-                        .then(
-                            if (selected) Modifier.border(2.5.dp, COUITheme.colorScheme.labelPrimary, CircleShape)
-                            else Modifier.border(1.dp, COUITheme.colorScheme.divider, CircleShape)
-                        )
-                        .clickable { prefs.updateAccent(i) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (selected) {
-                        Icon(
-                            COUIIcons.Ok, contentDescription = Prefs.accentNames[i],
-                            tint = Color.White, modifier = Modifier.size(18.dp),
-                        )
+                            .then(
+                                if (selected) Modifier.border(2.5.dp, colors.labelPrimary, CircleShape)
+                                else Modifier.border(1.dp, colors.divider, CircleShape)
+                            )
+                            .clickable {
+                                if (prefs.accent != i) {
+                                    haptic(CouiHapticEffect.Switch)
+                                    prefs.updateAccent(i)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) {
+                            Icon(
+                                COUIIcons.Ok,
+                                contentDescription = Prefs.accentNames.getOrElse(i) { "Color" },
+                                tint = checkTint,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -721,35 +943,20 @@ private fun SettingsScreen(actions: Actions, prefs: Prefs, topPad: androidx.comp
                         onSelectedIndexChange = { prefs.updateThemeMode(it) },
                     )
                 }
-                item {
-                    OverlayDropdownPreference(
-                        items = Prefs.darkStyleNames,
-                        selectedIndex = prefs.darkStyle,
-                        title = "Dark style",
-                        summary = "Background lift from black",
-                        startAction = { PrefIcon(COUIIcons.Hide) },
-                        onSelectedIndexChange = { prefs.updateDarkStyle(it) },
-                    )
-                }
                 item { AccentSwatches(prefs) }
                 item {
+                    val monetActive = prefs.accent != 0
                     OverlayDropdownPreference(
                         items = Prefs.paletteNames,
-                        selectedIndex = prefs.paletteStyle,
+                        selectedIndex = prefs.paletteStyle.coerceIn(0, Prefs.paletteNames.lastIndex),
                         title = "Monet palette style",
-                        summary = "How the seed expands into a scheme",
+                        summary = if (monetActive) {
+                            "How the seed expands into a scheme"
+                        } else {
+                            "Applies when a Monet seed color is picked"
+                        },
                         startAction = { PrefIcon(COUIIcons.Layers) },
                         onSelectedIndexChange = { prefs.updatePaletteStyle(it) },
-                    )
-                }
-                item {
-                    OverlayDropdownPreference(
-                        items = listOf("2021", "2025"),
-                        selectedIndex = prefs.colorSpec,
-                        title = "Monet color spec",
-                        summary = "2025 where the style supports it",
-                        startAction = { PrefIcon(COUIIcons.Info) },
-                        onSelectedIndexChange = { prefs.updateColorSpec(it) },
                     )
                 }
             }

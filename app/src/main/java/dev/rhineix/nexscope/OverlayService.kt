@@ -12,10 +12,13 @@ import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
 import android.view.WindowManager
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,21 +37,33 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +89,11 @@ import io.github.suqi8.coui.kmp.icon.extended.ChevronBackward
 import io.github.suqi8.coui.kmp.icon.extended.Close
 import io.github.suqi8.coui.kmp.icon.extended.Search
 import io.github.suqi8.coui.kmp.theme.COUITheme
+import io.github.suqi8.coui.kmp.utils.CouiHapticEffect
+import io.github.suqi8.coui.kmp.utils.rememberCouiHaptic
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Floating bubble + COUI panel over the game. ComposeView hosted directly in a
@@ -131,7 +151,10 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
                 COUITheme(controller = controller) {
                     OverlayRoot(
                         actions, prefs,
+                        pillOnRight = pillOnRight,
+                        pillAlignBottom = pillAlignBottom,
                         onPanelToggle = { open -> setPanelFocus(open) },
+                        onTimeScaleToggle = { enabled -> updateTimeScaleLayout(enabled) },
                         onDrag = { dx, dy -> moveBy(dx, dy) },
                         onDragEnd = { snapBubble() },
                         onClose = { stopSelf() },
@@ -150,6 +173,49 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
     private var bubbleY = 300
     private var panelPosX = -1
     private var panelPosY = -1
+    private var pillOnRight by mutableStateOf(true)
+    private var pillAlignBottom by mutableStateOf(false)
+
+    private fun pillOffsetPx(): Int {
+        val dm = resources.displayMetrics
+        return ((SPEED_PILL_WIDTH_DP + SPEED_PILL_GAP_DP) * dm.density).toInt()
+    }
+
+    private fun pillExtraHeightPx(prefs: Prefs): Int {
+        val dm = resources.displayMetrics
+        val bubbleWrapPx = ((prefs.bubbleSize + BUBBLE_RING_PAD_DP) * dm.density).toInt()
+        val approxPillH = (SPEED_PILL_APPROX_HEIGHT_DP * dm.density).toInt()
+        return (approxPillH - bubbleWrapPx).coerceAtLeast(0)
+    }
+
+    private fun syncBubblePosFromWindow(prefs: Prefs) {
+        bubbleX = if (Session.timeScaleEnabled && !pillOnRight) params.x + pillOffsetPx() else params.x
+        bubbleY = if (Session.timeScaleEnabled && pillAlignBottom) {
+            params.y + pillExtraHeightPx(prefs)
+        } else params.y
+    }
+
+    /** Anchor the floating speed pill beside the bubble without moving it under the finger. */
+    private fun updateTimeScaleLayout(enabled: Boolean) {
+        val prefs = Prefs.get(this)
+        val dm = resources.displayMetrics
+        val wrapPx = ((prefs.bubbleSize + BUBBLE_RING_PAD_DP) * dm.density).toInt()
+        if (enabled) {
+            pillOnRight = (bubbleX + wrapPx / 2) < (dm.widthPixels / 2)
+            pillAlignBottom = (bubbleY + wrapPx / 2) > (dm.heightPixels / 2)
+            val totalW = wrapPx + pillOffsetPx()
+            val desiredX = if (pillOnRight) bubbleX else bubbleX - pillOffsetPx()
+            val desiredY = if (pillAlignBottom) bubbleY - pillExtraHeightPx(prefs) else bubbleY
+            params.x = desiredX.coerceIn(0, (dm.widthPixels - totalW).coerceAtLeast(0))
+            params.y = desiredY.coerceIn(0, (dm.heightPixels - wrapPx).coerceAtLeast(0))
+        } else {
+            params.x = bubbleX.coerceIn(0, (dm.widthPixels - wrapPx).coerceAtLeast(0))
+            params.y = bubbleY.coerceIn(0, (dm.heightPixels - wrapPx).coerceAtLeast(0))
+        }
+        if (!panelOpen) {
+            composeView?.let { wm.updateViewLayout(it, params) }
+        }
+    }
 
     /** Bubble must not steal game input; the open panel needs focus for the keyboard. */
     private fun setPanelFocus(open: Boolean) {
@@ -159,7 +225,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         if (open) {
             // Remember where the bubble was; restore the panel where it was
             // last left (default: centered near the top), clamped on-screen.
-            bubbleX = params.x; bubbleY = params.y
+            syncBubblePosFromWindow(prefs)
             val dm = resources.displayMetrics
             val panelW = (prefs.panelWidth * dm.density).toInt()
                 .coerceAtMost(dm.widthPixels - (16 * dm.density).toInt())
@@ -174,7 +240,11 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         } else {
             panelPosX = params.x; panelPosY = params.y
             prefs.updatePanelPos(params.x, params.y)
-            params.x = bubbleX; params.y = bubbleY
+            if (Session.timeScaleEnabled) {
+                updateTimeScaleLayout(true)
+            } else {
+                params.x = bubbleX; params.y = bubbleY
+            }
         }
         params.flags = if (open) {
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -192,9 +262,10 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         params.x = (params.x + dx.toInt()).coerceIn(-(w - keep), dm.widthPixels - keep)
         params.y = (params.y + dy.toInt()).coerceIn(0, dm.heightPixels - keep)
         composeView?.let { wm.updateViewLayout(it, params) }
+        val prefs = Prefs.get(this)
         if (!panelOpen) {
-            bubbleX = params.x; bubbleY = params.y
-            Prefs.get(this).updateBubblePos(params.x, params.y)
+            syncBubblePosFromWindow(prefs)
+            prefs.updateBubblePos(bubbleX, bubbleY)
         } else {
             panelPosX = params.x; panelPosY = params.y
         }
@@ -209,12 +280,18 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         }
         if (!prefs.bubbleSnap) return
         val dm = resources.displayMetrics
-        val sizePx = (prefs.bubbleSize * dm.density).toInt()
+        val wrapPx = ((prefs.bubbleSize + BUBBLE_RING_PAD_DP) * dm.density).toInt()
         val margin = (10 * dm.density).toInt()
-        params.x = if (params.x + sizePx / 2 < dm.widthPixels / 2) margin
-            else (dm.widthPixels - sizePx - margin).coerceAtLeast(margin)
-        bubbleX = params.x; bubbleY = params.y
-        prefs.updateBubblePos(params.x, params.y)
+        val snapLeft = bubbleX + wrapPx / 2 < dm.widthPixels / 2
+        bubbleX = if (snapLeft) margin
+            else (dm.widthPixels - wrapPx - margin).coerceAtLeast(margin)
+        if (Session.timeScaleEnabled) {
+            pillOnRight = snapLeft
+            params.x = if (pillOnRight) bubbleX else (bubbleX - pillOffsetPx()).coerceAtLeast(0)
+        } else {
+            params.x = bubbleX
+        }
+        prefs.updateBubblePos(bubbleX, bubbleY)
         composeView?.let { wm.updateViewLayout(it, params) }
     }
 
@@ -241,19 +318,33 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
     }
 
     override fun onDestroy() {
+        if (Session.timeScaleEnabled && Session.pid >= 0) {
+            Actions(this).setTimeScale(false, Session.timeScale)
+        }
         composeView?.let { runCatching { wm.removeView(it) } }
         composeView = null
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         viewModelStore.clear()
+        Session.timeScaleEnabled = false
         Session.overlayRunning = false
         super.onDestroy()
     }
 }
 
+private const val SPEED_HOLD_MS = 600L
+private const val HOLD_RING_DELAY_MS = 140L
+private const val BUBBLE_RING_PAD_DP = 12
+private const val SPEED_PILL_WIDTH_DP = 244
+private const val SPEED_PILL_GAP_DP = 10
+private const val SPEED_PILL_APPROX_HEIGHT_DP = 196
+
 @Composable
 private fun OverlayRoot(
     actions: Actions, prefs: Prefs,
+    pillOnRight: Boolean,
+    pillAlignBottom: Boolean,
     onPanelToggle: (Boolean) -> Unit,
+    onTimeScaleToggle: (Boolean) -> Unit,
     onDrag: (Float, Float) -> Unit,
     onDragEnd: () -> Unit,
     onClose: () -> Unit,
@@ -265,72 +356,73 @@ private fun OverlayRoot(
         )
     }
     var pickerOpen by remember { mutableStateOf(false) }
+    var holdProgress by remember { mutableFloatStateOf(0f) }
+    var holding by remember { mutableStateOf(false) }
     val density = LocalDensity.current
+    val viewConfig = LocalViewConfiguration.current
+    val scope = rememberCoroutineScope()
+    val haptic = rememberCouiHaptic()
+    val actionsCtx = androidx.compose.ui.platform.LocalContext.current
 
     if (!open) {
-        val primary = COUITheme.colorScheme.primary
-        val bubbleShape = when (prefs.bubbleShape) {
-            1 -> RoundedCornerShape(percent = 38)
-            2 -> RoundedCornerShape(percent = 24)
-            else -> CircleShape
-        }
-        Box(
-            Modifier
-                .size(prefs.bubbleSize.dp)
-                .shadow(10.dp, bubbleShape)
-                .clip(bubbleShape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(
-                            Color(0xFF0A3D91).copy(alpha = prefs.bubbleOpacity),
-                            Color(0xFF0B84FF).copy(alpha = prefs.bubbleOpacity),
-                        )
-                    )
-                )
-                .border(1.5.dp, Color.White.copy(alpha = 0.35f), bubbleShape)
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragEnd = { onDragEnd() },
-                    ) { change, drag ->
-                        change.consume()
-                        onDrag(drag.x, drag.y)
+        val bubbleContent: @Composable () -> Unit = {
+            FloatingSpeedBubble(
+                prefs = prefs,
+                holding = holding,
+                holdProgress = holdProgress,
+                timeScaleEnabled = Session.timeScaleEnabled,
+                timeScale = Session.timeScale,
+                dragSlopPx = maxOf(viewConfig.touchSlop, with(density) { 12.dp.toPx() }),
+                onHoldStart = { holding = true; holdProgress = 0f },
+                onHoldProgress = { frac -> holdProgress = frac },
+                onHoldCancel = { holding = false; holdProgress = 0f },
+                onHoldComplete = {
+                    val next = !Session.timeScaleEnabled
+                    if (prefs.haptics) haptic(CouiHapticEffect.Switch)
+                    if (next && Session.pid < 0) {
+                        actions.setTimeScale(true, Session.timeScale)
+                        toast(actionsCtx, "Select a process first")
+                    } else {
+                        actions.setTimeScale(next, Session.timeScale)
+                        onTimeScaleToggle(Session.timeScaleEnabled)
                     }
-                }
-                .clickable {
+                    holding = false
+                    holdProgress = 0f
+                },
+                onTap = {
                     open = true
                     onPanelToggle(true)
                 },
-            contentAlignment = Alignment.Center,
-        ) {
-            Image(
-                painterResource(R.drawable.ic_nexscope_mark),
-                contentDescription = "Open NexScope",
-                modifier = Modifier.size((prefs.bubbleSize * 0.58f).dp),
+                onDrag = onDrag,
+                onDragEnd = onDragEnd,
+                scope = scope,
             )
-            // Attached / frozen indicator dot.
-            if (prefs.bubbleBadge && Session.pid >= 0) {
-                Box(
-                    Modifier.align(Alignment.TopEnd)
-                        .padding(top = 3.dp, end = 3.dp)
-                        .size(if (Session.frozen.isNotEmpty()) 13.dp else 10.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (Session.frozen.isNotEmpty())
-                                COUITheme.colorScheme.orange
-                            else COUITheme.colorScheme.green
-                        )
-                        .border(1.5.dp, Color.White, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (Session.frozen.isNotEmpty()) {
-                        Text(
-                            "${Session.frozen.size}",
-                            style = COUITheme.textStyles.bodyXS.copy(
-                                fontWeight = FontWeight.Bold, fontSize = 8.sp
-                            ),
-                            color = Color.White,
-                        )
-                    }
+        }
+
+        if (!Session.timeScaleEnabled) {
+            bubbleContent()
+        } else {
+            val pillContent: @Composable () -> Unit = {
+                TimeScalePill(
+                    prefs = prefs,
+                    speed = Session.timeScale,
+                    statusNote = Session.timeScaleNote,
+                    onSpeedChange = { next ->
+                        if (prefs.haptics) haptic(CouiHapticEffect.Switch)
+                        actions.setTimeScale(true, next)
+                    },
+                )
+            }
+            Row(
+                verticalAlignment = if (pillAlignBottom) Alignment.Bottom else Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(SPEED_PILL_GAP_DP.dp),
+            ) {
+                if (pillOnRight) {
+                    bubbleContent()
+                    pillContent()
+                } else {
+                    pillContent()
+                    bubbleContent()
                 }
             }
         }
@@ -499,8 +591,7 @@ private fun OverlayRoot(
             when (tab) {
                 0 -> SearchPanel(
                     actions, prefs, compact = true,
-                    modifier = if (expanded) Modifier.weight(1f).fillMaxWidth()
-                        else Modifier.fillMaxWidth(),
+                    modifier = Modifier.weight(1f, fill = expanded).fillMaxWidth(),
                     fillResults = expanded,
                 )
                 else -> Column(
@@ -529,16 +620,12 @@ private fun QuickSettings(actions: Actions, prefs: Prefs, onClose: () -> Unit) {
             prefs.updateThemeMode(listOf("System", "Light", "Dark").indexOf(it))
         }
         SectionTitle("Accent")
-        ChipRow(Prefs.accentNames, Prefs.accentNames[prefs.accent]) {
-            prefs.updateAccent(Prefs.accentNames.indexOf(it))
+        ChipRow(Prefs.accentNames, Prefs.accentNames.getOrElse(prefs.accent) { "COUI Blue" }) {
+            prefs.updateAccent(Prefs.accentNames.indexOf(it).coerceAtLeast(0))
         }
         SectionTitle("Monet palette")
         ChipRow(Prefs.paletteNames, Prefs.paletteNames[prefs.paletteStyle]) {
             prefs.updatePaletteStyle(Prefs.paletteNames.indexOf(it))
-        }
-        SectionTitle("Dark style")
-        ChipRow(Prefs.darkStyleNames, Prefs.darkStyleNames[prefs.darkStyle]) {
-            prefs.updateDarkStyle(Prefs.darkStyleNames.indexOf(it))
         }
         SectionTitle("Panel opacity ${(prefs.panelOpacity * 100).toInt()}%")
         Slider(
@@ -602,6 +689,469 @@ private fun QuickSettings(actions: Actions, prefs: Prefs, onClose: () -> Unit) {
             style = COUITheme.textStyles.bodyS,
             color = COUITheme.colorScheme.labelSecondary,
             modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+}
+
+
+@Composable
+private fun FloatingSpeedBubble(
+    prefs: Prefs,
+    holding: Boolean,
+    holdProgress: Float,
+    timeScaleEnabled: Boolean,
+    timeScale: Float,
+    dragSlopPx: Float,
+    onHoldStart: () -> Unit,
+    onHoldProgress: (Float) -> Unit,
+    onHoldCancel: () -> Unit,
+    onHoldComplete: () -> Unit,
+    onTap: () -> Unit,
+    onDrag: (Float, Float) -> Unit,
+    onDragEnd: () -> Unit,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    val colors = COUITheme.colorScheme
+    val accent = colors.primary
+    val cutout = colors.backgroundWithCard
+    val bubbleShape = when (prefs.bubbleShape) {
+        1 -> RoundedCornerShape(percent = 38)
+        2 -> RoundedCornerShape(percent = 24)
+        else -> CircleShape
+    }
+    val wrapSize = (prefs.bubbleSize + BUBBLE_RING_PAD_DP).dp
+    Box(
+        modifier = Modifier.size(wrapSize),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Circular hold-progress ring around the bubble (only shown after HOLD_RING_DELAY_MS).
+        Canvas(modifier = Modifier.size(wrapSize)) {
+            if (holding && holdProgress > 0f) {
+                val strokeW = 3.5.dp.toPx()
+                val pad = strokeW / 2f
+                val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                drawArc(
+                    color = accent.copy(alpha = 0.22f),
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(pad, pad),
+                    size = arcSize,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = accent,
+                    startAngle = -90f,
+                    sweepAngle = 360f * holdProgress.coerceIn(0f, 1f),
+                    useCenter = false,
+                    topLeft = Offset(pad, pad),
+                    size = arcSize,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                )
+            }
+        }
+        Box(
+            Modifier
+                .size(prefs.bubbleSize.dp)
+                .shadow(10.dp, bubbleShape)
+                .clip(bubbleShape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            lerp(Color(0xFF080E1C), accent, 0.48f).copy(alpha = prefs.bubbleOpacity),
+                            accent.copy(alpha = prefs.bubbleOpacity),
+                        )
+                    )
+                )
+                .border(
+                    width = if (timeScaleEnabled) 2.dp else 1.5.dp,
+                    color = if (timeScaleEnabled) accent else Color.White.copy(alpha = 0.35f),
+                    shape = bubbleShape,
+                )
+                .pointerInput(dragSlopPx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val pointerId = down.id
+                        val startPos = down.position
+                        var dragging = false
+                        var holdFired = false
+                        var ringStarted = false
+
+                        val holdJob: Job = scope.launch {
+                            val startNs = System.nanoTime()
+                            val delayNs = HOLD_RING_DELAY_MS * 1_000_000L
+                            val holdNs = SPEED_HOLD_MS * 1_000_000L
+                            val fillSpan = (holdNs - delayNs).coerceAtLeast(1L)
+                            while (isActive) {
+                                val elapsed = System.nanoTime() - startNs
+                                if (elapsed >= delayNs) {
+                                    if (!ringStarted) {
+                                        ringStarted = true
+                                        onHoldStart()
+                                    }
+                                    val frac = ((elapsed - delayNs).toFloat() / fillSpan).coerceIn(0f, 1f)
+                                    onHoldProgress(frac)
+                                }
+                                if (elapsed >= holdNs) {
+                                    holdFired = true
+                                    onHoldComplete()
+                                    break
+                                }
+                                withFrameNanos { }
+                            }
+                        }
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                if (!holdFired) {
+                                    val moved = (change.position - startPos).getDistance()
+                                    if (!dragging && moved > dragSlopPx) {
+                                        dragging = true
+                                        holdJob.cancel()
+                                        if (ringStarted) onHoldCancel()
+                                    }
+                                }
+                                if (dragging) {
+                                    val delta = change.positionChange()
+                                    if (delta != Offset.Zero) {
+                                        change.consume()
+                                        onDrag(delta.x, delta.y)
+                                    }
+                                }
+                            }
+                        } finally {
+                            holdJob.cancel()
+                            if (!holdFired && ringStarted) onHoldCancel()
+                        }
+
+                        if (dragging) {
+                            onDragEnd()
+                        } else if (!holdFired) {
+                            onTap()
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painterResource(R.drawable.ic_nexscope_mark),
+                contentDescription = "Open NexScope",
+                modifier = Modifier.size((prefs.bubbleSize * 0.58f).dp),
+            )
+        }
+        // Attached / frozen indicator dot sitting half-inside / half-outside on the rim.
+        if (prefs.bubbleBadge && Session.pid >= 0) {
+            val hasFrozen = Session.frozen.isNotEmpty()
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(bottom = 3.dp, end = 3.dp)
+                    .size(if (hasFrozen) 16.dp else 13.dp)
+                    .shadow(3.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(if (hasFrozen) colors.orange else accent)
+                    .border(2.dp, cutout, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (hasFrozen) {
+                    Text(
+                        "${Session.frozen.size}",
+                        style = COUITheme.textStyles.bodyXS.copy(
+                            fontWeight = FontWeight.ExtraBold, fontSize = 8.sp
+                        ),
+                        color = Color.White,
+                    )
+                }
+            }
+        }
+        // Active time-scale multiplier badge.
+        if (timeScaleEnabled) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .clip(CircleShape)
+                    .background(accent)
+                    .border(1.5.dp, cutout, CircleShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    "${Prefs.formatTimeScale(timeScale)}×",
+                    style = COUITheme.textStyles.bodyXS.copy(
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 10.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Color.White,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimeScalePill(
+    prefs: Prefs,
+    speed: Float,
+    statusNote: String,
+    onSpeedChange: (Float) -> Unit,
+) {
+    val colors = COUITheme.colorScheme
+    val accent = colors.primary
+    val pillRadius = prefs.cornerRadius.coerceIn(14, 24).dp
+    val pillBg = colors.backgroundWithCard.copy(alpha = 0.55f + 0.45f * prefs.panelOpacity)
+    Column(
+        Modifier
+            .width(SPEED_PILL_WIDTH_DP.dp)
+            .shadow(16.dp, RoundedCornerShape(pillRadius))
+            .clip(RoundedCornerShape(pillRadius))
+            .background(pillBg)
+            .border(1.dp, accent.copy(alpha = 0.30f), RoundedCornerShape(pillRadius))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier.size(8.dp).clip(CircleShape).background(accent)
+            )
+            Text(
+                "TIME SCALE",
+                style = COUITheme.textStyles.bodyXS.copy(
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.sp,
+                    fontSize = 10.sp,
+                ),
+                color = accent,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            val canDecrease = speed > Prefs.MIN_TIME_SCALE
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accent.copy(alpha = 0.14f))
+                    .border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                    .alpha(if (canDecrease) 1f else 0.35f)
+                    .clickable(enabled = canDecrease) {
+                        onSpeedChange(speed - Prefs.TIME_SCALE_STEP)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "−",
+                    style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.Bold, fontSize = 22.sp),
+                    color = colors.labelPrimary,
+                )
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(
+                        Prefs.formatTimeScale(speed),
+                        style = COUITheme.textStyles.bodyL.copy(
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 30.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = colors.labelPrimary,
+                    )
+                    Text(
+                        "×",
+                        style = COUITheme.textStyles.bodyM.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                        ),
+                        color = accent,
+                        modifier = Modifier.padding(bottom = 3.dp, start = 1.dp),
+                    )
+                }
+                Text(
+                    "game speed",
+                    style = COUITheme.textStyles.bodyXS.copy(fontSize = 10.sp),
+                    color = colors.labelSecondary,
+                )
+            }
+            val canIncrease = speed < Prefs.MAX_TIME_SCALE
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accent.copy(alpha = 0.14f))
+                    .border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                    .alpha(if (canIncrease) 1f else 0.35f)
+                    .clickable(enabled = canIncrease) {
+                        onSpeedChange(speed + Prefs.TIME_SCALE_STEP)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "+",
+                    style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.Bold, fontSize = 22.sp),
+                    color = colors.labelPrimary,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Prefs.timeScalePresets.forEach { preset ->
+                val active = kotlin.math.abs(speed - preset) < 0.05f
+                val label = if (preset == preset.toInt().toFloat()) {
+                    "${preset.toInt()}×"
+                } else {
+                    "${Prefs.formatTimeScale(preset)}×"
+                }
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (active) accent else colors.container12)
+                        .border(
+                            1.dp,
+                            if (active) accent else accent.copy(alpha = 0.22f),
+                            RoundedCornerShape(9.dp),
+                        )
+                        .clickable { onSpeedChange(preset) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = COUITheme.textStyles.bodyXS.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = if (active) Color.White else colors.labelPrimary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                "0.1×",
+                style = COUITheme.textStyles.bodyXS.copy(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                color = colors.labelSecondary,
+            )
+            TimeScaleSlider(
+                value = speed,
+                accent = accent,
+                trackBg = colors.labelSecondary.copy(alpha = 0.25f),
+                onValueChange = { onSpeedChange(it) },
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "10×",
+                style = COUITheme.textStyles.bodyXS.copy(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                color = colors.labelSecondary,
+            )
+        }
+        if (statusNote.isNotEmpty()) {
+            Text(
+                statusNote,
+                style = COUITheme.textStyles.bodyXS.copy(fontSize = 9.5.sp),
+                color = accent,
+                maxLines = 1,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimeScaleSlider(
+    value: Float,
+    accent: Color,
+    trackBg: Color,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val minV = Prefs.MIN_TIME_SCALE
+    val maxV = Prefs.MAX_TIME_SCALE
+    val fraction = ((value - minV) / (maxV - minV)).coerceIn(0f, 1f)
+    Canvas(
+        modifier = modifier
+            .height(28.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    fun emitAt(x: Float) {
+                        val pad = 10.dp.toPx()
+                        val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+                        val frac = ((x - pad) / usable).coerceIn(0f, 1f)
+                        val raw = minV + frac * (maxV - minV)
+                        val snapped = Prefs.clampTimeScale(raw)
+                        onValueChange(snapped)
+                    }
+                    down.consume()
+                    emitAt(down.position.x)
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!ch.pressed) {
+                            ch.consume()
+                            break
+                        }
+                        if (ch.positionChange() != Offset.Zero) {
+                            ch.consume()
+                            emitAt(ch.position.x)
+                        }
+                    }
+                }
+            },
+    ) {
+        val cy = size.height / 2f
+        val thumbR = 9.dp.toPx()
+        val trackH = 5.dp.toPx()
+        val startX = thumbR
+        val endX = (size.width - thumbR).coerceAtLeast(startX + 1f)
+        val thumbX = startX + (endX - startX) * fraction
+
+        drawLine(
+            color = trackBg,
+            start = Offset(startX, cy),
+            end = Offset(endX, cy),
+            strokeWidth = trackH,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = accent,
+            start = Offset(startX, cy),
+            end = Offset(thumbX, cy),
+            strokeWidth = trackH,
+            cap = StrokeCap.Round,
+        )
+        drawCircle(
+            color = accent,
+            radius = thumbR,
+            center = Offset(thumbX, cy),
+        )
+        drawCircle(
+            color = Color.White,
+            radius = thumbR - 2.5.dp.toPx(),
+            center = Offset(thumbX, cy),
         )
     }
 }
