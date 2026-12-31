@@ -53,6 +53,12 @@ data class SavedEntry(
 data class UndoEntry(
     val addr: String, val type: String, val original: String, val key: String,
 )
+
+/** One ARM64 hardware watchpoint hit (instruction that wrote to the target address). */
+data class WatchEntry(
+    val pc: String, val insn: String, val modRef: String,
+    val x0: String, val x1: String, val x8: String, val count: Int,
+)
 data class ProcInfo(
     val pid: Int, val uid: Int, val oom: Int, val cmd: String,
     val pkg: String, val suffix: String, val label: String, val isUserApp: Boolean,
@@ -72,6 +78,8 @@ object Session {
     var procPkg by mutableStateOf("")
     var type by mutableStateOf("i32")
     var region by mutableStateOf("game")
+    /** Active search mode persisted across overlay minimize/reopen. */
+    var searchMode by mutableStateOf("exact")
     /** Type the current result set was scanned with (write/refine must use it). */
     var scanType by mutableStateOf("i32")
     var count by mutableLongStateOf(-1L)
@@ -86,6 +94,10 @@ object Session {
     /** Go-to-address row shown instead of scan hits; refresh re-reads it. */
     var addressMode by mutableStateOf(false)
     val frozen = mutableStateListOf<String>()
+    /** Hex PC addresses currently patched with ARM64 NOP / custom bytes. */
+    val patchedCode = mutableStateListOf<String>()
+    /** Latest ARM64 hardware watchpoint results (persists across overlay minimize/reopen). */
+    val watchRows = mutableStateListOf<WatchEntry>()
     /** Last test write (addr to original value) for one-tap Restore. */
     var testAddr by mutableStateOf<String?>(null)
     var testOriginal by mutableStateOf<String?>(null)
@@ -104,7 +116,7 @@ object Session {
     val types = listOf("i32", "f32", "i64", "f64", "i16", "i8")
     // "game" = anon + heap + writable data segments + ashmem (where game
     // values live); the rest are the raw region classes.
-    val regions = listOf("game", "anon", "heap", "all", "libs", "stack", "code")
+    val regions = listOf("game", "native", "anon", "heap", "all", "libs", "stack", "code")
 
     fun initDefaults(prefs: Prefs) {
         if (pid < 0) {
@@ -261,6 +273,8 @@ class Actions(private val ctx: Context) {
         Session.selected = null
         Session.addressMode = false
         Session.frozen.clear()
+        Session.patchedCode.clear()
+        Session.watchRows.clear()
         Session.timeScaleEnabled = false
         Session.timeScaleHooks = 0
         Session.timeScaleNote = ""
@@ -315,29 +329,42 @@ class Actions(private val ctx: Context) {
             "fuzzy" -> "scan ${Session.type} ${Session.region} fuzzy $v ${extra.trim()}"
             "xor" -> "scan ${Session.type} ${Session.region} xor $v ${extra.trim()}"
             "xorauto" -> "scan ${Session.type} ${Session.region} xorauto $v"
+            "encrypted" -> "scan ${Session.type} ${Session.region} encrypted $v"
             else -> "scan ${Session.type} ${Session.region} exact $v"
         } + scanOptions()
         Session.scanType = Session.type
         Session.addressMode = false
+        Session.watchRows.clear()
         Session.matchValue = when (mode) {
-            "exact", "fuzzy", "xor", "xorauto" -> v
+            "exact", "fuzzy", "xor", "xorauto", "encrypted" -> v
             else -> null
         }
         run(cmd, "Searching ${Session.type}/${Session.region}…") { r ->
             Session.count = parseCount(r)
             Session.selected = null
-            val truncated = r.firstOrNull()?.contains("truncated") == true
-            val cancelled = r.firstOrNull()?.contains("cancelled") == true
+            val hdr = r.firstOrNull().orEmpty()
+            val isSnapshot = hdr.contains("snapshot")
+            val truncated = hdr.contains("truncated")
+            val cancelled = hdr.contains("cancelled")
             Session.status = when {
                 cancelled -> "Search cancelled — ${Session.count} partial results"
                 Session.count == 0L -> "0 results — check the type (health/HP is usually f32) and region"
+                mode == "encrypted" -> "${Session.count} RAM slots snapshotted — change value in game, then Refine = new value (XOR / +offset / ×mult)"
+                isSnapshot && mode == "unknown" -> "${Session.count} RAM slots snapshotted (full RAM) — change value in game, then tap ≠ Chg / ↓ Dec / ↑ Inc"
+                isSnapshot && mode == "xorauto" -> "${Session.count} RAM slots snapshotted — change value in game, then Refine = new value (XOR)"
                 mode == "xorauto" -> "${Session.count} encrypted candidates — change the value in game, then Refine = new value"
                 mode == "exact" && Session.count > 20 ->
                     "${Session.count} found — change the value in game (one move), then tap Decreased or Refine = new value. " +
-                        "If it never isolates, the value may be obscured: try XOR auto."
+                        "If it never isolates, try Encrypted."
                 else -> "${Session.count} results — change the value in game, then refine"
             } + if (truncated) " (scan hit the results cap — refine or raise Max results)" else ""
-            loadResults()
+            if (isSnapshot) {
+                Session.results.clear()
+                Session.matchingCount = -1
+                Session.unreadableCount = 0
+            } else {
+                loadResults()
+            }
         }
     }
 
@@ -860,7 +887,8 @@ class Actions(private val ctx: Context) {
                         .postDelayed({ step(i + 1) }, ms)
                 }
                 "read", "write", "freeze", "unfreeze", "count", "results",
-                "search", "refine", "timescale", "timescalestatus" -> {
+                "search", "refine", "timescale", "timescalestatus",
+                "watch", "codepatch", "coderestore", "codelist" -> {
                     val cmd = when (tok[0]) {
                         "search" -> {
                             // search type region mode [value] [extra]
@@ -894,6 +922,56 @@ class Actions(private val ctx: Context) {
             }
         }
         step(0)
+    }
+
+    /** ARM64 hardware watchpoint: capture instructions that write to [addr]. */
+    fun watchWrites(addr: String, sec: Int = 6, cb: (List<WatchEntry>) -> Unit) {
+        if (Session.pid < 0) { Session.status = "Select a process first"; return }
+        run("watch 0x$addr $sec", "Watching writes to 0x$addr (${sec}s) — trigger the change in game…") { r ->
+            val out = ArrayList<WatchEntry>()
+            for (i in 1 until r.size) {
+                val tok = r[i].trim().split(Regex("\\s+"))
+                if (tok.size < 7) continue
+                val pc = tok[0].removePrefix("0x").lowercase()
+                val insn = tok[1]
+                val count = tok.last().toIntOrNull() ?: 1
+                val x8 = tok[tok.size - 2]
+                val x1 = tok[tok.size - 3]
+                val x0 = tok[tok.size - 4]
+                val modRef = tok.subList(2, tok.size - 4).joinToString(" ")
+                out.add(WatchEntry(pc, insn, modRef, x0, x1, x8, count))
+            }
+            Session.watchRows.clear()
+            Session.watchRows.addAll(out)
+            Session.status = if (out.isEmpty()) {
+                "No writes captured in ${sec}s — trigger the action in game while watching"
+            } else {
+                "Captured ${out.size} writer(s) — tap NOP to disable or Restore to undo"
+            }
+            cb(out)
+        }
+    }
+
+    /** Patch an ARM64 instruction at [pcAddr] with NOP (1f2003d5). */
+    fun codePatchNop(pcAddr: String, onDone: () -> Unit = {}) {
+        if (Session.pid < 0) return
+        val pc = pcAddr.removePrefix("0x").lowercase()
+        run("codepatch 0x$pc 1f2003d5", "Patching 0x$pc → NOP…") {
+            if (pc !in Session.patchedCode) Session.patchedCode.add(pc)
+            Session.status = "Patched 0x$pc → ARM64 NOP (1f2003d5)"
+            onDone()
+        }
+    }
+
+    /** Restore original ARM64 instruction bytes at [pcAddr]. */
+    fun codeRestore(pcAddr: String, onDone: () -> Unit = {}) {
+        if (Session.pid < 0) return
+        val pc = pcAddr.removePrefix("0x").lowercase()
+        run("coderestore 0x$pc", "Restoring 0x$pc…") {
+            Session.patchedCode.remove(pc)
+            Session.status = "Restored original instruction at 0x$pc"
+            onDone()
+        }
     }
 
     private fun parseCount(r: List<String>): Long =

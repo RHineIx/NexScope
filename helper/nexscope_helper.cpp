@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <queue>
 #include <utility>
@@ -207,6 +208,17 @@ static bool regionMatch(const Region& r, const std::string& cat, bool needWrite)
             r.path.rfind("/dev/ashmem",0)!=0) return false;
         return true;
     }
+    if (cat=="native") {
+        if (r.perms[1]!='w') return false;
+        if (r.path.rfind("[stack",0)==0) return false;
+        if (r.path.rfind("/dev/",0)==0 &&
+            r.path.rfind("/dev/ashmem",0)!=0) return false;
+        if (r.path.find("dalvik")!=std::string::npos) return false;
+        if (r.path.find("art-")!=std::string::npos) return false;
+        if (r.path.find(".dex")!=std::string::npos || r.path.find(".odex")!=std::string::npos ||
+            r.path.find(".vdex")!=std::string::npos) return false;
+        return true;
+    }
     if (cat=="all") return r.perms[1]=='w';
     if (cat=="anon") return anon;
     if (cat=="heap") return anon || r.path=="[heap]";
@@ -306,12 +318,32 @@ static void freezeLoop() {
 // A chunk that fails as a whole (one guard/unmapped page inside it) is
 // retried page by page and only its readable runs are scanned, instead of
 // silently dropping up to 4MB of candidates.
+static int regionPriority(const Region& r) {
+    // Scan native C++/Unity/Unreal heaps FIRST so Unknown scans never burn
+    // the candidate cap inside low-address Dalvik/ART Java heaps before
+    // reaching high-address [anon:libc_malloc] / [anon:scudo:*] arenas.
+    if (r.path.empty() || r.path == "[heap]" ||
+        r.path.find("libc_malloc") != std::string::npos ||
+        r.path.find("scudo") != std::string::npos) return 0;
+    if (r.path.find(".so") != std::string::npos) return 1;
+    if (r.path.find("dalvik") != std::string::npos ||
+        r.path.find("art-") != std::string::npos) return 3;
+    return 2;
+}
 template <typename F>
 static void scanRegions(const std::string& cat, bool needWrite, size_t overlap, F&& cb) {
     struct Chunk { uint64_t addr; size_t want; size_t total; };
+    auto maps = readMaps(g_pid);
+    std::vector<Region> matched;
+    matched.reserve(maps.size());
+    for (auto& r : maps) {
+        if (regionMatch(r,cat,needWrite)) matched.push_back(r);
+    }
+    std::stable_sort(matched.begin(), matched.end(), [](const Region& a, const Region& b) {
+        return regionPriority(a) < regionPriority(b);
+    });
     std::vector<Chunk> chunks;
-    for (auto& r : readMaps(g_pid)) {
-        if (!regionMatch(r,cat,needWrite)) continue;
+    for (auto& r : matched) {
         uint64_t addr = r.start;
         while (addr < r.end) {
             size_t want = (size_t)std::min<uint64_t>(kChunk, r.end-addr);
@@ -742,6 +774,334 @@ static bool applyTimeScale(double scale, std::string& infoOut, std::string& errO
     return true;
 }
 
+
+// ============================================================================
+// Upgrade #1 & #4: Full-RAM Disk-Backed Snapshot (up to 512 MB) for Unknown,
+// XOR-auto, and Encrypted (XOR + Offset + Inverted + Linear Multiplier) scans.
+// ============================================================================
+static const char* kSnapPath = "/data/local/tmp/nexscope_snap.bin";
+static const uint64_t kSnapMaxBytes = 512ULL << 20;
+
+struct SnapChunk {
+    uint64_t addr;
+    uint32_t len;
+    uint64_t fileOff;
+};
+static bool g_snapActive = false;
+static std::string g_snapMode; // "unknown" | "xorauto" | "encrypted"
+static uint64_t g_snapPlain = 0;
+static int g_snapStep = 4;
+static size_t g_snapTotalSlots = 0;
+static std::vector<SnapChunk> g_snapChunks;
+
+static void clearSnapshot() {
+    g_snapActive = false;
+    g_snapMode.clear();
+    g_snapPlain = 0;
+    g_snapTotalSlots = 0;
+    g_snapChunks.clear();
+    unlink(kSnapPath);
+}
+
+static bool takeFullSnapshot(const std::string& cat, Type t, int step,
+                             const std::string& mode, uint64_t plain,
+                             bool& truncatedOut) {
+    clearSnapshot();
+    truncatedOut = false;
+    FILE* fp = fopen(kSnapPath, "wb");
+    if (!fp) return false;
+    auto maps = readMaps(g_pid);
+    std::vector<Region> matched;
+    matched.reserve(maps.size());
+    for (auto& r : maps) {
+        if (regionMatch(r, cat, true)) matched.push_back(r);
+    }
+    std::stable_sort(matched.begin(), matched.end(), [](const Region& a, const Region& b) {
+        return regionPriority(a) < regionPriority(b);
+    });
+    const size_t kBufSz = 1u << 20;
+    std::vector<uint8_t> buf(kBufSz);
+    uint64_t written = 0;
+    int sz = typeSize(t);
+    size_t totalSlots = 0;
+    for (auto& r : matched) {
+        if (cancelled()) break;
+        uint64_t addr = r.start;
+        while (addr < r.end) {
+            if (cancelled()) break;
+            if (written >= kSnapMaxBytes) { truncatedOut = true; break; }
+            size_t want = (size_t)std::min<uint64_t>(kBufSz, r.end - addr);
+            if (written + want > kSnapMaxBytes) {
+                want = (size_t)(kSnapMaxBytes - written);
+                truncatedOut = true;
+            }
+            if (readMem(g_pid, addr, buf.data(), want)) {
+                if (fwrite(buf.data(), 1, want, fp) != want) {
+                    fclose(fp); clearSnapshot(); return false;
+                }
+                g_snapChunks.push_back({addr, (uint32_t)want, written});
+                written += want;
+                if (want >= (size_t)sz) totalSlots += ((want - sz) / step) + 1;
+            }
+            addr += want;
+        }
+        if (truncatedOut) break;
+    }
+    fclose(fp);
+    g_snapActive = true;
+    g_snapMode = mode;
+    g_snapPlain = plain;
+    g_snapStep = step;
+    g_snapTotalSlots = totalSlots;
+    return true;
+}
+
+static bool refineFromSnapshot(const std::string& mode, uint64_t want,
+                               const std::vector<std::string>& tok) {
+    FILE* fp = fopen(kSnapPath, "rb");
+    if (!fp) { clearSnapshot(); return false; }
+    int sz = typeSize(g_type);
+    int step = std::max(1, g_snapStep);
+    uint64_t mask = sz == 8 ? ~0ULL : ((1ULL << (sz * 8)) - 1);
+    double w = rawAsDouble(g_type, want);
+    double tol = (mode == "fuzzy" && tok.size() >= 4) ? strtod(tok[3].c_str(), nullptr) : 0.0;
+    double hi = 0.0;
+    if (mode == "range" && tok.size() >= 4) {
+        bool p2 = false; uint64_t hiR = parseRaw(g_type, tok[3], p2);
+        hi = rawAsDouble(g_type, hiR);
+    }
+    std::vector<uint8_t> oldBuf, curBuf;
+    std::vector<Hit> out;
+    out.reserve(65536);
+    bool isXorAuto = (g_snapMode == "xorauto");
+    bool isEncrypted = (g_snapMode == "encrypted");
+    bool xorDetected = isXorAuto;
+    int64_t dPlain = (int64_t)want - (int64_t)g_snapPlain;
+
+    for (auto& sc : g_snapChunks) {
+        if (cancelled() || out.size() >= g_cap) break;
+        oldBuf.resize(sc.len);
+        curBuf.resize(sc.len);
+        if (fseeko(fp, (off_t)sc.fileOff, SEEK_SET) != 0) break;
+        if (fread(oldBuf.data(), 1, sc.len, fp) != sc.len) break;
+        if (!readMem(g_pid, sc.addr, curBuf.data(), sc.len)) continue;
+        for (size_t i = 0; i + sz <= sc.len; i += step) {
+            uint64_t oldRaw = loadRaw(oldBuf.data() + i, g_type);
+            uint64_t curRaw = loadRaw(curBuf.data() + i, g_type);
+            bool keep = false;
+            uint64_t aux = 0;
+            if (isXorAuto && mode == "exact") {
+                uint64_t key = (oldRaw ^ g_snapPlain) & mask;
+                if (((curRaw ^ key) & mask) == (want & mask)) {
+                    keep = true;
+                    aux = key;
+                }
+            } else if (isEncrypted && mode == "exact") {
+                // Match ANY of: XOR key, constant offset (+k / inverted -k), or integer multiplier (*k)
+                uint64_t key = (oldRaw ^ g_snapPlain) & mask;
+                if (oldRaw != curRaw && ((curRaw ^ key) & mask) == (want & mask)) {
+                    keep = true; aux = key; xorDetected = true;
+                } else if (dPlain != 0 && g_type != T_F32 && g_type != T_F64) {
+                    int64_t oS = (g_type == T_I32) ? (int64_t)(int32_t)oldRaw : (int64_t)oldRaw;
+                    int64_t cS = (g_type == T_I32) ? (int64_t)(int32_t)curRaw : (int64_t)curRaw;
+                    int64_t diff = cS - oS;
+                    if (diff == dPlain || diff == -dPlain) {
+                        keep = true; aux = 0;
+                    } else if (diff != 0 && (diff % dPlain) == 0) {
+                        int64_t k = diff / dPlain;
+                        if (k >= -10000 && k <= 10000) { keep = true; aux = 0; }
+                    }
+                }
+            } else {
+                double c = rawAsDouble(g_type, curRaw);
+                double o = rawAsDouble(g_type, oldRaw);
+                if (mode == "exact") keep = (g_type == T_F32 || g_type == T_F64) ? c == w : curRaw == want;
+                else if (mode == "changed") keep = curRaw != oldRaw;
+                else if (mode == "unchanged") keep = curRaw == oldRaw;
+                else if (mode == "increased") keep = c > o;
+                else if (mode == "decreased") keep = c < o;
+                else if (mode == "greater") keep = c > w;
+                else if (mode == "less") keep = c < w;
+                else if (mode == "fuzzy") keep = std::isfinite(c) && std::fabs(c - w) <= tol;
+                else if (mode == "range") keep = c >= std::min(w, hi) && c <= std::max(w, hi);
+            }
+            if (keep) {
+                out.push_back({sc.addr + i, curRaw, aux});
+                if (out.size() >= g_cap) { g_truncated = true; break; }
+            }
+        }
+    }
+    fclose(fp);
+    if (!cancelled()) {
+        g_hits.swap(out);
+        g_xor = isXorAuto || (isEncrypted && xorDetected && !g_hits.empty() && g_hits[0].aux != 0);
+        g_hitsVersion++;
+        clearSnapshot();
+    }
+    return true;
+}
+
+// ============================================================================
+// Upgrade #2: ARM64 Hardware Watchpoint ("What writes to this address")
+// ============================================================================
+#ifndef NT_ARM_HW_WATCH
+#define NT_ARM_HW_WATCH 0x403
+#endif
+
+struct WatchHit {
+    uint64_t pc;
+    uint32_t insn;
+    uint64_t x0, x1, x8;
+    uint32_t count;
+};
+
+static std::vector<int> listThreads(int pid) {
+    std::vector<int> tids;
+    char p[64]; snprintf(p, sizeof p, "/proc/%d/task", pid);
+    DIR* d = opendir(p); if (!d) return tids;
+    while (auto* e = readdir(d)) {
+        int tid = atoi(e->d_name);
+        if (tid > 0) tids.push_back(tid);
+    }
+    closedir(d);
+    std::sort(tids.begin(), tids.end());
+    if (tids.size() > 64) tids.resize(64);
+    return tids;
+}
+
+static bool setArm64Watch(int tid, uint64_t addr, bool enable) {
+    struct user_hwdebug_state dreg;
+    memset(&dreg, 0, sizeof dreg);
+    struct iovec iov = { &dreg, sizeof dreg };
+    if (ptrace(PTRACE_GETREGSET, tid, (void*)NT_ARM_HW_WATCH, &iov) < 0) return false;
+    if (enable) {
+        dreg.dbg_regs[0].addr = addr & ~7ULL;
+        // BAS = 0xFF (8 bytes), LSC = 2 (store/write), PAC = 2 (EL0 user), E = 1
+        dreg.dbg_regs[0].ctrl = (0xFFU << 5) | (2U << 3) | (2U << 1) | 1U;
+    } else {
+        dreg.dbg_regs[0].addr = 0;
+        dreg.dbg_regs[0].ctrl = 0;
+    }
+    iov.iov_len = offsetof(struct user_hwdebug_state, dbg_regs) + sizeof(dreg.dbg_regs[0]);
+    return ptrace(PTRACE_SETREGSET, tid, (void*)NT_ARM_HW_WATCH, &iov) == 0;
+}
+
+static std::vector<WatchHit> runHardwareWatch(uint64_t targetAddr, int timeoutSec, std::string& emsg) {
+    std::vector<WatchHit> hits;
+    auto tids = listThreads(g_pid);
+    if (tids.empty()) { emsg = "no threads"; return hits; }
+    std::vector<int> attached;
+    for (int tid : tids) {
+        if (ptrace(PTRACE_SEIZE, tid, 0, 0) < 0) continue;
+        if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) < 0) {
+            ptrace(PTRACE_DETACH, tid, 0, 0);
+            continue;
+        }
+        int st = 0;
+        if (waitpid(tid, &st, __WALL) <= 0) {
+            ptrace(PTRACE_DETACH, tid, 0, 0);
+            continue;
+        }
+        if (setArm64Watch(tid, targetAddr, true)) {
+            attached.push_back(tid);
+        } else {
+            ptrace(PTRACE_DETACH, tid, 0, 0);
+            continue;
+        }
+        ptrace(PTRACE_CONT, tid, 0, 0);
+    }
+    if (attached.empty()) {
+        emsg = "hardware watchpoint unsupported by kernel/device";
+        return hits;
+    }
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, std::min(timeoutSec, 20)));
+    std::map<uint64_t, WatchHit> byPc;
+    while (std::chrono::steady_clock::now() < deadline && !cancelled() && byPc.size() < 16) {
+        int st = 0;
+        pid_t tid = waitpid(-1, &st, __WALL | WNOHANG);
+        if (tid <= 0) {
+            usleep(5000);
+            continue;
+        }
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            attached.erase(std::remove(attached.begin(), attached.end(), tid), attached.end());
+            continue;
+        }
+        if (WIFSTOPPED(st)) {
+            int sig = WSTOPSIG(st);
+            if (sig == SIGTRAP) {
+                struct user_pt_regs regs;
+                memset(&regs, 0, sizeof regs);
+                struct iovec iov = { &regs, sizeof regs };
+                if (ptrace(PTRACE_GETREGSET, tid, (void*)NT_PRSTATUS, &iov) == 0) {
+                    uint64_t pc = regs.pc;
+                    auto it = byPc.find(pc);
+                    if (it != byPc.end()) {
+                        it->second.count++;
+                    } else {
+                        uint32_t insn = 0;
+                        readMem(g_pid, pc, &insn, 4);
+                        byPc[pc] = { pc, insn, regs.regs[0], regs.regs[1], regs.regs[8], 1 };
+                    }
+                }
+                // Step 1 instruction with watchpoint disabled so we don't re-trap infinitely.
+                setArm64Watch(tid, targetAddr, false);
+                ptrace(PTRACE_SINGLESTEP, tid, 0, 0);
+                int st2 = 0;
+                waitpid(tid, &st2, __WALL);
+                setArm64Watch(tid, targetAddr, true);
+                ptrace(PTRACE_CONT, tid, 0, 0);
+            } else {
+                ptrace(PTRACE_CONT, tid, 0, (void*)(long)sig);
+            }
+        }
+    }
+
+    // Always clean up watchpoints and detach every thread!
+    for (int tid : attached) {
+        ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+        int st = 0;
+        for (int tries = 0; tries < 20; tries++) {
+            pid_t w = waitpid(tid, &st, __WALL | WNOHANG);
+            if (w == tid) break;
+            usleep(2000);
+        }
+        setArm64Watch(tid, targetAddr, false);
+        ptrace(PTRACE_DETACH, tid, 0, 0);
+    }
+
+    for (auto& kv : byPc) hits.push_back(kv.second);
+    std::sort(hits.begin(), hits.end(), [](const WatchHit& a, const WatchHit& b) {
+        return a.count > b.count;
+    });
+    return hits;
+}
+
+// ============================================================================
+// Upgrade #3: Live ARM64 Code Patching (with 1-tap Restore)
+// ============================================================================
+static std::map<std::pair<int, uint64_t>, std::vector<uint8_t>> g_codePatches;
+
+static bool parseHexBytes(const std::string& hex, std::vector<uint8_t>& out) {
+    out.clear();
+    if (hex.empty() || (hex.size() % 2) != 0) return false;
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        char* end = nullptr;
+        unsigned long b = strtoul(hex.substr(i, 2).c_str(), &end, 16);
+        if (!end || *end != '\0' || b > 255) return false;
+        out.push_back((uint8_t)b);
+    }
+    return !out.empty();
+}
+
+static std::string toHexBytes(const std::vector<uint8_t>& v) {
+    std::string out; out.reserve(v.size() * 2);
+    char b[4];
+    for (uint8_t x : v) { snprintf(b, sizeof b, "%02x", x); out += b; }
+    return out;
+}
+
 int main() {
     setvbuf(stdout,nullptr,_IOLBF,0);
     std::thread freezer(freezeLoop);
@@ -778,7 +1138,7 @@ int main() {
           line=queue.front(); queue.pop(); }
         auto tok = split(line);
         const std::string& cmd = tok[0];
-        if (cmd=="scan"||cmd=="aob"||cmd=="text"||cmd=="refine"||cmd=="pointer"||cmd=="ptrchain")
+        if (cmd=="scan"||cmd=="aob"||cmd=="text"||cmd=="refine"||cmd=="pointer"||cmd=="ptrchain"||cmd=="watch")
             g_activeSeq++;
 
         if (cmd=="quit") { ok(); endResp(); break; }
@@ -820,7 +1180,7 @@ int main() {
         }
         else if (cmd=="scan" && tok.size()>=4) {
             Type t; if(!parseType(tok[1],t)) { err("bad type"); endResp(); continue; }
-            g_type=t; g_bytesLen=0; g_hits.clear(); g_truncated=false; g_xor=false; g_hitsVersion++;
+            clearSnapshot(); g_type=t; g_bytesLen=0; g_hits.clear(); g_truncated=false; g_xor=false; g_hitsVersion++;
             const std::string& cat=tok[2]; const std::string& mode=tok[3];
             int sz=typeSize(t);
             int step=scanStep(sz,tok);
@@ -834,6 +1194,12 @@ int main() {
                             if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
             } else if (mode=="unknown") {
+                bool snapTrunc = false;
+                if (takeFullSnapshot(cat, t, step, "unknown", 0, snapTrunc)) {
+                    g_truncated = snapTrunc;
+                    ok(std::to_string(g_snapTotalSlots) + " snapshot" + (snapTrunc ? " truncated" : "") + (cancelled() ? " cancelled" : ""));
+                    endResp(); continue;
+                }
                 scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
                         out.push_back({base+i,valAt(buf,i),0});
@@ -875,14 +1241,17 @@ int main() {
                         if (valAt(buf,i)==stored) { out.push_back({base+i,stored,key});
                             if(hitCount.fetch_add(1)+1>=g_cap) return; }
                     }});
-            } else if (mode=="xorauto" && tok.size()>=5) {
-                // Differential encrypted search: every slot is a candidate whose
-                // key is derived as stored^plain. A later refine-exact with the
-                // new plain value keeps only slots whose stored value matches
-                // newPlain^key, which isolates the real encrypted value.
+            } else if ((mode=="xorauto" || mode=="encrypted") && tok.size()>=5) {
                 bool pok; uint64_t plain=parseRaw(t,tok[4],pok);
                 if(!pok){err("bad value");endResp();continue;}
-                g_xor=true;
+                bool snapTrunc = false;
+                if (takeFullSnapshot(cat, t, step, mode, plain, snapTrunc)) {
+                    g_truncated = snapTrunc;
+                    if (mode=="xorauto") g_xor = true;
+                    ok(std::to_string(g_snapTotalSlots) + " snapshot" + (snapTrunc ? " truncated" : "") + (cancelled() ? " cancelled" : ""));
+                    endResp(); continue;
+                }
+                g_xor = (mode=="xorauto");
                 scanRegions(cat,true,sz,[&](uint64_t base,const uint8_t* buf,size_t total,size_t mainLen,std::vector<Hit>& out,std::atomic<size_t>& hitCount){
                     for (size_t i=0;i+sz<=total && i<mainLen;i+=step) {
                         uint64_t stored=valAt(buf,i);
@@ -954,6 +1323,11 @@ int main() {
             bool pok=true; uint64_t want=0;
             if (tok.size()>=3) want=parseRaw(g_type,tok[2],pok);
             if ((mode=="exact"||mode=="greater"||mode=="less"||mode=="fuzzy"||mode=="range") && !pok) { err("bad value"); endResp(); continue; }
+            if (g_snapActive) {
+                refineFromSnapshot(mode, want, tok);
+                ok(std::to_string(g_hits.size()) + (g_truncated ? " truncated" : "") + (cancelled() ? " cancelled" : ""));
+                endResp(); continue;
+            }
            
             std::vector<Hit> next; next.reserve(g_hits.size());
             int sz = g_type==T_BYTES ? std::max(1,g_bytesLen) : typeSize(g_type);
@@ -1008,7 +1382,7 @@ int main() {
                 ok(std::to_string(g_hits.size()));
             }
         }
-        else if (cmd=="count") ok(std::to_string(g_hits.size()));
+        else if (cmd=="count") ok(std::to_string(g_snapActive ? g_snapTotalSlots : g_hits.size()));
         else if (cmd=="alive") ok(targetAlive()?"1":"0");
         else if (cmd=="results" && tok.size()>=3) {
             size_t off=(size_t)atoll(tok[1].c_str()), lim=(size_t)atoll(tok[2].c_str());
@@ -1327,9 +1701,71 @@ int main() {
             snprintf(buf, sizeof(buf), "%d %.1f %u", active ? 1 : 0, active ? g_tsScale : 1.0, hooks);
             ok(buf);
         }
+        else if (cmd=="watch" && tok.size()>=2) {
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
+            uint64_t targetAddr = strtoull(tok[1].c_str(), nullptr, 0);
+            int sec = tok.size() >= 3 ? atoi(tok[2].c_str()) : 8;
+            std::string emsg;
+            auto whits = runHardwareWatch(targetAddr, sec, emsg);
+            if (!emsg.empty()) { err(emsg); endResp(); continue; }
+            auto maps = readMaps(g_pid);
+            ok(std::to_string(whits.size()));
+            for (auto& wh : whits) {
+                std::string mref = moduleRefFor(wh.pc, maps);
+                if (mref.empty()) mref = "unknown";
+                printf("%llx %08x %s %llx %llx %llx %u\n",
+                    (unsigned long long)wh.pc, wh.insn, mref.c_str(),
+                    (unsigned long long)wh.x0, (unsigned long long)wh.x1,
+                    (unsigned long long)wh.x8, wh.count);
+            }
+        }
+        else if (cmd=="codepatch" && tok.size()>=3) {
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
+            uint64_t addr = strtoull(tok[1].c_str(), nullptr, 0);
+            std::vector<uint8_t> patchBytes;
+            if (!parseHexBytes(tok[2], patchBytes) || patchBytes.size() > 64) {
+                err("bad hex bytes"); endResp(); continue;
+            }
+            auto key = std::make_pair(g_pid, addr);
+            if (g_codePatches.find(key) == g_codePatches.end()) {
+                std::vector<uint8_t> orig(patchBytes.size());
+                if (!readMem(g_pid, addr, orig.data(), orig.size())) {
+                    err("cannot read code address"); endResp(); continue;
+                }
+                g_codePatches[key] = std::move(orig);
+            }
+            if (writeMem(g_pid, addr, patchBytes.data(), patchBytes.size())) {
+                ok("patched " + toHexBytes(g_codePatches[key]) + " -> " + toHexBytes(patchBytes));
+            } else {
+                err("code write failed");
+            }
+        }
+        else if (cmd=="coderestore" && tok.size()>=2) {
+            if (!targetAlive()) { err("target process changed — reattach"); endResp(); continue; }
+            uint64_t addr = strtoull(tok[1].c_str(), nullptr, 0);
+            auto key = std::make_pair(g_pid, addr);
+            auto it = g_codePatches.find(key);
+            if (it == g_codePatches.end()) { err("not patched"); endResp(); continue; }
+            if (writeMem(g_pid, addr, it->second.data(), it->second.size())) {
+                std::string origHex = toHexBytes(it->second);
+                g_codePatches.erase(it);
+                ok("restored " + origHex);
+            } else {
+                err("code restore failed");
+            }
+        }
+        else if (cmd=="codelist") {
+            ok(std::to_string(g_codePatches.size()));
+            for (auto& kv : g_codePatches) {
+                if (kv.first.first == g_pid) {
+                    printf("%llx %s\n", (unsigned long long)kv.first.second, toHexBytes(kv.second).c_str());
+                }
+            }
+        }
         else err("unknown command");
         endResp();
     }
+    clearSnapshot();
     closeTimeScaleCtl();
     g_run=false;
     freezer.join();

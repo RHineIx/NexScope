@@ -500,4 +500,42 @@ object TablerIcons {
             }
         }
     }
+
+    val Eye: ImageVector by lazy {
+        icon("Eye") {
+            p {
+                moveTo(10f, 12f); arcTo(2f, 2f, 0f, true, false, 14f, 12f)
+                arcTo(2f, 2f, 0f, true, false, 10f, 12f)
+                moveTo(21f, 12f)
+                curveTo(18.6f, 16f, 15.6f, 18f, 12f, 18f)
+                curveTo(8.4f, 18f, 5.4f, 16f, 3f, 12f)
+                curveTo(5.4f, 8f, 8.4f, 6f, 12f, 6f)
+                curveTo(15.6f, 6f, 18.6f, 8f, 21f, 12f)
+            }
+        }
+    }
+
+    val Bolt: ImageVector by lazy {
+        icon("Bolt") {
+            p {
+                moveTo(13f, 3f); verticalLineTo(10f); horizontalLineTo(19f)
+                lineTo(11f, 21f); verticalLineTo(14f); horizontalLineTo(5f)
+                lineTo(13f, 3f); close()
+            }
+        }
+    }
+
+    val Link: ImageVector by lazy {
+        icon("Link") {
+            p {
+                moveTo(9f, 15f); lineTo(15f, 9f)
+                moveTo(11f, 6f); lineTo(11.463f, 5.464f)
+                arcTo(5f, 5f, 0f, false, true, 18.534f, 12.535f)
+                lineTo(18f, 13f)
+                moveTo(13f, 18f); lineTo(12.603f, 18.534f)
+                arcTo(5.07f, 5.07f, 0f, false, true, 5.476f, 11.407f)
+                lineTo(6f, 11f)
+            }
+        }
+    }
 }

@@ -37,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -198,9 +199,9 @@ fun SectionTitle(text: String) {
 }
 
 private val searchModes = listOf(
-    "exact" to "Exact", "unknown" to "Unknown", "range" to "Range",
-    "fuzzy" to "Fuzzy", "xor" to "XOR key", "xorauto" to "XOR auto",
-    "group" to "Group", "aob" to "AoB", "text" to "Text",
+    "exact" to "Exact", "unknown" to "Unknown", "encrypted" to "Encrypted",
+    "range" to "Range", "fuzzy" to "Fuzzy", "xor" to "XOR key",
+    "xorauto" to "XOR auto", "group" to "Group", "aob" to "AoB", "text" to "Text",
 )
 
 /**
@@ -214,7 +215,8 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
     val ctx = LocalContext.current
     val haptic = rememberCouiHaptic()
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    var mode by remember { mutableStateOf("exact") }
+    val mode = Session.searchMode
+    var inspectorTab by remember { mutableStateOf(0) } // 0=Edit, 1=Watch, 2=Pointers
     var value by remember { mutableStateOf("") }
     var extra by remember { mutableStateOf("") }
     var editValue by remember { mutableStateOf("") }
@@ -312,7 +314,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
             Spacer(Modifier.height(4.dp))
             ChipFlow {
                 searchModes.forEach { (id, label) ->
-                    NexChip(selected = mode == id, label = label) { mode = id; buzz() }
+                    NexChip(selected = mode == id, label = label) { Session.searchMode = id; buzz() }
                 }
             }
         }
@@ -378,24 +380,17 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
             }
             actions.search(mode, v, ex)
         }
-        if (mode == "exact") {
-            Spacer(Modifier.height(8.dp))
+        if (mode == "exact" && addressInput != null) {
+            Spacer(Modifier.height(6.dp))
             ChipFlow {
-                if (addressInput != null) {
-                    NexChip(selected = true,
-                        label = "Address mode — Go to 0x$addressInput") { doSearch() }
-                } else {
-                    NexChip(selected = false, label = "Go to address (0x…)") {
-                        value = "0x"
-                        Session.status = "Paste or type the address after 0x, then tap Go to address"
-                    }
-                }
+                NexChip(selected = true,
+                    label = "Go to 0x$addressInput") { doSearch() }
             }
         }
         // Type guidance: small counts (Moves, coins) are almost never i64/f64.
         val smallInt = value.trim().toLongOrNull()?.let { kotlin.math.abs(it) < 1_000_000L } == true
         if ((Session.type == "i64" || Session.type == "f64") && smallInt &&
-            mode in listOf("exact", "fuzzy", "xor", "xorauto", "range")
+            mode in listOf("exact", "fuzzy", "xor", "xorauto", "encrypted", "range")
         ) {
             Spacer(Modifier.height(8.dp))
             ChipFlow {
@@ -562,9 +557,9 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                 val isSel = Session.selected?.addr == row.addr
                 val frozen = row.addr in Session.frozen
                 val matching = Session.matchValue != null && row.value == Session.matchValue
+                Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
                 Box(
                     Modifier.fillMaxWidth()
-                        .padding(bottom = 6.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(
                             when {
@@ -579,7 +574,7 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                                 RoundedCornerShape(16.dp),
                             ) else Modifier
                         )
-                        .clickable(enabled = row.value != "unreadable") { Session.selected = row }
+                        .clickable(enabled = row.value != "unreadable") { buzz(); Session.selected = if (isSel) null else row }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -636,228 +631,394 @@ fun SearchPanel(actions: Actions, prefs: Prefs, compact: Boolean, modifier: Modi
                         }
                     }
                 }
-            }
-            if (Session.selected != null) {
-                item(key = "pointer_actions") {
+                if (isSel) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(COUITheme.colorScheme.container12)
+                        .border(1.dp, COUITheme.colorScheme.primary.copy(alpha = 0.20f),
+                            RoundedCornerShape(20.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // Inspector header: address + live value + close
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        NexTextButton(text = "Pointer scan", small = true, onClick = {
-                            actions.pointerScan(Session.selected!!.addr) { lines ->
-                                pointerText = lines.take(60).joinToString("\n")
-                                    .ifEmpty { "No pointer candidates" }
-                            }
-                        })
-                        NexTextButton(text = "Chain scan", small = true, onClick = {
-                            actions.ptrChainScan(Session.selected!!.addr, chainDepth) { rows ->
-                                chainRows = rows
-                                pointerText = if (rows.isEmpty()) "No pointer chains found" else null
-                            }
-                        })
-                        listOf(2, 3, 4).forEach { d ->
-                            NexChip(selected = chainDepth == d, label = "D$d") { chainDepth = d }
-                        }
-                    }
-                }
-            }
-            itemsIndexed(chainRows.take(30), key = { idx, _ -> "chain_$idx" }) { _, row ->
-                val addr = row.getOrElse(0) { "" }
-                val offs = row.getOrElse(1) { "" }
-                val modRef = row.getOrElse(3) { "" }
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 6.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(COUITheme.colorScheme.container12)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            (if (modRef.isNotEmpty()) modRef.substringAfterLast('/')
-                             else "0x$addr") + " → " +
-                                offs.split(",").joinToString(" → ") { "+0x$it" },
-                            style = COUITheme.textStyles.bodyXS.copy(
-                                fontFamily = FontFamily.Monospace),
-                            color = COUITheme.colorScheme.labelPrimary, maxLines = 2,
-                        )
-                        Text(
-                            row.getOrElse(2) { "" },
-                            style = COUITheme.textStyles.bodyXS,
-                            color = COUITheme.colorScheme.labelSecondary, maxLines = 1,
-                        )
-                    }
-                    if (modRef.isNotEmpty()) {
-                        NexTextButton(text = "Save chain", small = true, onClick = {
-                            val cut = modRef.lastIndexOf("+0x")
-                            val module = modRef.substring(0, cut)
-                            val modOff = modRef.substring(cut + 3)
-                            val sel = Session.selected
-                            Session.saved.add(
-                                SavedEntry(
-                                    addr = sel?.addr ?: addr, type = Session.scanType,
-                                    value = sel?.value ?: "", proc = Session.procName,
-                                    key = sel?.key ?: "0",
-                                    label = "Chain ${module.substringAfterLast('/')}",
-                                    pkg = Session.procPkg, module = module,
-                                    moduleOffset = modOff, chain = offs,
-                                )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "0x${row.addr}" + if (row.key != "0") " · XOR" else "",
+                                style = COUITheme.textStyles.bodyS.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                ),
+                                color = COUITheme.colorScheme.labelPrimary,
+                                maxLines = 1,
                             )
-                            Session.storeSaved(prefs)
-                            Session.status = "Pointer chain saved — it re-resolves after restart"
-                        })
+                            Text(
+                                "Value: ${row.value} (${Session.scanType})",
+                                style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
+                                color = COUITheme.colorScheme.labelSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            Modifier.size(28.dp)
+                                .clip(CircleShape)
+                                .background(COUITheme.colorScheme.container12)
+                                .clickable { buzz(); Session.selected = null },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                TablerIcons.X,
+                                contentDescription = "Close",
+                                tint = COUITheme.colorScheme.labelSecondary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
                     }
-                }
-            }
-            pointerText?.let { txt ->
-                item(key = "pointer_text") {
-                    Column(Modifier.fillMaxWidth()) {
-                        Text(
-                            txt,
-                            style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
-                            color = COUITheme.colorScheme.labelSecondary,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                        NexTextButton(text = "Copy pointer results", small = true, onClick = { copyText(ctx, "pointers", txt) })
-                    }
-                }
-            }
-        }
-        Session.selected?.let { sel ->
-            item(key = "selected_editor") {
-            Column(Modifier.fillMaxWidth()) {
-            Spacer(Modifier.height(10.dp))
-            Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
-                    .background(COUITheme.colorScheme.container12)
-                    .border(1.dp, COUITheme.colorScheme.primary.copy(alpha = 0.16f),
-                        RoundedCornerShape(20.dp))
-                    .padding(12.dp)
-            ) {
-            Text(
-                "Write to 0x${sel.addr} (current ${sel.value})" +
-                    if (sel.key != "0") " · XOR key 0x${sel.key}" else "",
-                style = COUITheme.textStyles.bodyS,
-                color = COUITheme.colorScheme.labelSecondary,
-            )
-            if (Session.count > 1) {
-                Text(
-                    "${Session.count} candidates — test with a small change first: " +
-                        "Test +5, watch the game, Restore if it is the wrong address. " +
-                        "Freezing a wrong address can crash the game.",
-                    style = COUITheme.textStyles.bodyXS,
-                    color = COUITheme.colorScheme.labelSecondary,
-                )
-                Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    NexButton(onClick = { buzz(); dismissKeyboard(); actions.testWrite(sel) },
-                        small = true, text = "Test +5")
-                    if (Session.testAddr == sel.addr && Session.testOriginal != null) {
-                        NexTextButton(text = "Restore ${Session.testOriginal}", small = true,
-                            onClick = { buzz(); dismissKeyboard(); actions.restoreTest(sel) })
-                    }
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                NexField(
-                    value = editValue,
-                    onValueChange = { editValue = it },
-                    label = "New value",
-                    keyboardType = KeyboardType.Number,
-                    modifier = Modifier.weight(1f),
-                )
-                NexButton(onClick = {
-                    buzz(); dismissKeyboard()
-                    actions.write(sel.addr, Session.scanType,
-                        normalizeValue(editValue, Session.scanType, prefs.hexInput), sel.key,
-                        undoOriginal = sel.value)
-                }, text = "Write")
-                val frozen = sel.addr in Session.frozen
-                val verified = Session.count <= 1 || Session.testAddr == sel.addr
-                NexTextButton(
-                    text = when {
-                        frozen -> "Frozen"
-                        !verified && freezeWarnAddr == sel.addr -> "Freeze anyway?"
-                        else -> "Freeze"
-                    },
-                    onClick = {
-                        buzz(); dismissKeyboard()
-                        when {
-                            frozen -> actions.unfreeze(sel.addr)
-                            !verified && freezeWarnAddr != sel.addr -> {
-                                freezeWarnAddr = sel.addr
-                                Session.status = "Not test-verified — freezing a wrong " +
-                                    "address can crash the game. Test +5 first, or tap Freeze anyway."
-                            }
-                            else -> {
-                                freezeWarnAddr = null
-                                actions.write(sel.addr, Session.scanType,
-                                    normalizeValue(editValue, Session.scanType, prefs.hexInput),
-                                    sel.key, freeze = true, undoOriginal = sel.value)
+
+                    // 3-tab segmented action bar: Edit | Watch | Pointers
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(COUITheme.colorScheme.container12)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            Triple(0, "Edit", TablerIcons.Edit),
+                            Triple(1, "Watch" + if (Session.watchRows.isNotEmpty()) " (${Session.watchRows.size})" else "", TablerIcons.Eye),
+                            Triple(2, "Pointers", TablerIcons.Link),
+                        ).forEach { (idx, label, ic) ->
+                            val active = inspectorTab == idx
+                            Row(
+                                Modifier.weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(
+                                        if (active) COUITheme.colorScheme.primary
+                                        else Color.Transparent
+                                    )
+                                    .clickable { buzz(); inspectorTab = idx }
+                                    .padding(vertical = 7.dp, horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    ic,
+                                    contentDescription = null,
+                                    tint = if (active) Color.White else COUITheme.colorScheme.labelSecondary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    label,
+                                    style = COUITheme.textStyles.bodyXS.copy(
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                    ),
+                                    color = if (active) Color.White else COUITheme.colorScheme.labelSecondary,
+                                    maxLines = 1,
+                                )
                             }
                         }
-                    },
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                NexField(
-                    value = saveName,
-                    onValueChange = { saveName = it },
-                    label = "Saved name (optional)",
-                    modifier = Modifier.weight(1f),
-                )
-                NexButton(text = "Save", small = true, onClick = {
-                    val modParts = sel.moduleRef.substringBeforeLast("+0x", "")
-                        .takeIf { it.isNotEmpty() }
-                    val entry = SavedEntry(
-                        sel.addr, Session.scanType, sel.value,
-                        Session.procName, sel.key, saveName.trim(),
-                        pkg = Session.procPkg,
-                        module = modParts ?: "",
-                        moduleOffset = if (modParts != null)
-                            sel.moduleRef.substringAfterLast("+0x") else "",
-                    )
-                    val idx = Session.saved.indexOfFirst {
-                        it.addr == sel.addr && it.type == Session.scanType
                     }
-                    if (idx >= 0) Session.saved[idx] = entry else Session.saved.add(entry)
-                    Session.storeSaved(prefs)
-                    toast(ctx, "Saved ${saveName.trim().ifBlank { "0x${sel.addr}" }}")
-                })
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                NexTextButton(text = "Copy address", small = true, onClick = { copyText(ctx, "addr", "0x${sel.addr}") })
-                NexTextButton(text = "Copy value", small = true, onClick = { copyText(ctx, "value", sel.value) })
-                NexTextButton(text = if (hexText == null) "Hex view" else "Hide hex",
-                    small = true, onClick = {
-                        if (hexText != null) hexText = null
-                        else actions.dump(sel.addr) { hexText = it ?: "Unreadable" }
-                    })
-                if (Session.undoStack.isNotEmpty()) {
-                    NexTextButton(
-                        text = "Undo write (${Session.undoStack.size})", small = true,
-                        onClick = { buzz(); actions.undoWrite() },
-                    )
+
+                    when (inspectorTab) {
+                        0 -> {
+                            // TAB 0: Edit / Freeze / Save / Quick tools
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                NexField(
+                                    value = editValue,
+                                    onValueChange = { editValue = it },
+                                    label = "New value",
+                                    keyboardType = KeyboardType.Number,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                NexButton(
+                                    onClick = {
+                                        buzz(); dismissKeyboard()
+                                        actions.write(
+                                            row.addr, Session.scanType,
+                                            normalizeValue(editValue, Session.scanType, prefs.hexInput),
+                                            row.key, undoOriginal = row.value,
+                                        )
+                                    },
+                                    primary = true,
+                                    small = true,
+                                    text = "Write",
+                                )
+                                val frozen = row.addr in Session.frozen
+                                val verified = Session.count <= 1 || Session.testAddr == row.addr
+                                NexTextButton(
+                                    small = true,
+                                    text = when {
+                                        frozen -> "Frozen"
+                                        !verified && freezeWarnAddr == row.addr -> "Confirm?"
+                                        else -> "Freeze"
+                                    },
+                                    onClick = {
+                                        buzz(); dismissKeyboard()
+                                        when {
+                                            frozen -> actions.unfreeze(row.addr)
+                                            !verified && freezeWarnAddr != row.addr -> {
+                                                freezeWarnAddr = row.addr
+                                                Session.status = "Not test-verified — tap Test +5 first, or tap Confirm? to freeze anyway."
+                                            }
+                                            else -> {
+                                                freezeWarnAddr = null
+                                                actions.write(
+                                                    row.addr, Session.scanType,
+                                                    normalizeValue(editValue, Session.scanType, prefs.hexInput),
+                                                    row.key, freeze = true, undoOriginal = row.value,
+                                                )
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                NexField(
+                                    value = saveName,
+                                    onValueChange = { saveName = it },
+                                    label = "Label (optional)",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                NexButton(
+                                    text = "Save",
+                                    small = true,
+                                    onClick = {
+                                        val modParts = row.moduleRef.substringBeforeLast("+0x", "")
+                                            .takeIf { it.isNotEmpty() }
+                                        val entry = SavedEntry(
+                                            row.addr, Session.scanType, row.value,
+                                            Session.procName, row.key, saveName.trim(),
+                                            pkg = Session.procPkg,
+                                            module = modParts ?: "",
+                                            moduleOffset = if (modParts != null)
+                                                row.moduleRef.substringAfterLast("+0x") else "",
+                                        )
+                                        val idx = Session.saved.indexOfFirst {
+                                            it.addr == row.addr && it.type == Session.scanType
+                                        }
+                                        if (idx >= 0) Session.saved[idx] = entry else Session.saved.add(entry)
+                                        Session.storeSaved(prefs)
+                                        toast(ctx, "Saved ${saveName.trim().ifBlank { "0x${row.addr}" }}")
+                                    },
+                                )
+                            }
+                            ChipFlow {
+                                if (Session.count > 1) {
+                                    NexChip(selected = false, label = "Test +5") {
+                                        buzz(); dismissKeyboard(); actions.testWrite(row)
+                                    }
+                                    if (Session.testAddr == row.addr && Session.testOriginal != null) {
+                                        NexChip(selected = true, label = "Restore ${Session.testOriginal}") {
+                                            buzz(); dismissKeyboard(); actions.restoreTest(row)
+                                        }
+                                    }
+                                }
+                                NexChip(selected = false, label = "Copy addr") { copyText(ctx, "addr", "0x${row.addr}") }
+                                NexChip(selected = false, label = "Copy val") { copyText(ctx, "value", row.value) }
+                                NexChip(selected = hexText != null, label = if (hexText == null) "Hex" else "Hide hex") {
+                                    if (hexText != null) hexText = null
+                                    else actions.dump(row.addr) { hexText = it ?: "Unreadable" }
+                                }
+                                if (Session.undoStack.isNotEmpty()) {
+                                    NexChip(selected = false, label = "Undo (${Session.undoStack.size})") {
+                                        buzz(); actions.undoWrite()
+                                    }
+                                }
+                            }
+                            hexText?.let { hex ->
+                                Text(
+                                    hex,
+                                    style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
+                                    color = COUITheme.colorScheme.labelSecondary,
+                                )
+                            }
+                        }
+
+                        1 -> {
+                            // TAB 1: ARM64 Hardware Watchpoint & 1-tap NOP / Restore
+                            NexButton(
+                                onClick = {
+                                    buzz()
+                                    actions.watchWrites(row.addr, 6) { }
+                                },
+                                primary = true,
+                                small = true,
+                                enabled = !Session.busy,
+                                modifier = Modifier.fillMaxWidth(),
+                                text = "Who writes to 0x${row.addr} (6s)",
+                                icon = TablerIcons.Eye,
+                            )
+                            if (Session.watchRows.isEmpty()) {
+                                Text(
+                                    "Tap above, minimize the panel, and trigger the change in game within 6s.",
+                                    style = COUITheme.textStyles.bodyXS,
+                                    color = COUITheme.colorScheme.labelSecondary,
+                                )
+                            } else {
+                                Session.watchRows.forEach { w ->
+                                    val isPatched = w.pc in Session.patchedCode
+                                    Row(
+                                        Modifier.fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(
+                                                if (isPatched) COUITheme.colorScheme.orange.copy(alpha = 0.14f)
+                                                else COUITheme.colorScheme.primary.copy(alpha = 0.08f)
+                                            )
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                (w.modRef.substringAfterLast('/').ifEmpty { "0x${w.pc}" }) + " · ×${w.count}",
+                                                style = COUITheme.textStyles.bodyXS.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                                ),
+                                                color = if (isPatched) COUITheme.colorScheme.orange else COUITheme.colorScheme.labelPrimary,
+                                                maxLines = 1,
+                                            )
+                                            Text(
+                                                "0x${w.pc} · ${w.insn}",
+                                                style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
+                                                color = COUITheme.colorScheme.labelSecondary,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
+                                        if (isPatched) {
+                                            NexTextButton(
+                                                text = "Restore",
+                                                small = true,
+                                                enabled = !Session.busy,
+                                                onClick = { buzz(); actions.codeRestore(w.pc) },
+                                            )
+                                        } else {
+                                            NexButton(
+                                                text = "NOP",
+                                                icon = TablerIcons.Bolt,
+                                                primary = true,
+                                                small = true,
+                                                enabled = !Session.busy,
+                                                onClick = { buzz(); actions.codePatchNop(w.pc) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        2 -> {
+                            // TAB 2: Pointer scan & Chain scan
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                NexButton(
+                                    text = "Pointer",
+                                    small = true,
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !Session.busy,
+                                    onClick = {
+                                        buzz()
+                                        actions.pointerScan(row.addr) { lines ->
+                                            pointerText = lines.take(60).joinToString("\n")
+                                                .ifEmpty { "No pointer candidates" }
+                                        }
+                                    },
+                                )
+                                NexButton(
+                                    text = "Chain (D$chainDepth)",
+                                    primary = true,
+                                    small = true,
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !Session.busy,
+                                    onClick = {
+                                        buzz()
+                                        actions.ptrChainScan(row.addr, chainDepth) { rows ->
+                                            chainRows = rows
+                                            pointerText = if (rows.isEmpty()) "No pointer chains found" else null
+                                        }
+                                    },
+                                )
+                            }
+                            ChipFlow {
+                                listOf(2, 3, 4).forEach { d ->
+                                    NexChip(selected = chainDepth == d, label = "Depth $d") { buzz(); chainDepth = d }
+                                }
+                            }
+                            chainRows.take(20).forEach { crow ->
+                                val addr = crow.getOrElse(0) { "" }
+                                val offs = crow.getOrElse(1) { "" }
+                                val modRef = crow.getOrElse(3) { "" }
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(COUITheme.colorScheme.primary.copy(alpha = 0.08f))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            (if (modRef.isNotEmpty()) modRef.substringAfterLast('/') else "0x$addr") +
+                                                " → " + offs.split(",").joinToString(" → ") { "+0x$it" },
+                                            style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
+                                            color = COUITheme.colorScheme.labelPrimary,
+                                            maxLines = 2,
+                                        )
+                                        Text(
+                                            crow.getOrElse(2) { "" },
+                                            style = COUITheme.textStyles.bodyXS,
+                                            color = COUITheme.colorScheme.labelSecondary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    if (modRef.isNotEmpty()) {
+                                        NexTextButton(text = "Save", small = true, onClick = {
+                                            val cut = modRef.lastIndexOf("+0x")
+                                            val module = modRef.substring(0, cut)
+                                            val modOff = modRef.substring(cut + 3)
+                                            Session.saved.add(
+                                                SavedEntry(
+                                                    addr = row.addr, type = Session.scanType,
+                                                    value = row.value, proc = Session.procName,
+                                                    key = row.key,
+                                                    label = "Chain ${module.substringAfterLast('/')}",
+                                                    pkg = Session.procPkg, module = module,
+                                                    moduleOffset = modOff, chain = offs,
+                                                )
+                                            )
+                                            Session.storeSaved(prefs)
+                                            Session.status = "Pointer chain saved — it re-resolves after restart"
+                                        })
+                                    }
+                                }
+                            }
+                            pointerText?.let { txt ->
+                                Text(
+                                    txt,
+                                    style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
+                                    color = COUITheme.colorScheme.labelSecondary,
+                                )
+                                NexTextButton(text = "Copy results", small = true, onClick = { copyText(ctx, "pointers", txt) })
+                            }
+                        }
+                    }
                 }
-            }
-            hexText?.let { hex ->
-                Text(
-                    hex,
-                    style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
-                    color = COUITheme.colorScheme.labelSecondary,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-            }
-            }
-            }
+                }
+                }
             }
         }
     }
@@ -1362,10 +1523,33 @@ fun ScriptConsole(actions: Actions, prefs: Prefs) {
             }
             Spacer(Modifier.height(8.dp))
         }
+        val ctx = LocalContext.current
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NexChip(selected = false, label = "Paste") {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                if (clip.isNotEmpty()) {
+                    val onlyComments = script.lines().all { it.isBlank() || it.trimStart().startsWith("#") }
+                    script = if (script.isBlank() || onlyComments) clip else script.trimEnd() + "\n" + clip
+                } else {
+                    toast(ctx, "Clipboard is empty")
+                }
+            }
+            NexChip(selected = false, label = "Clear") { script = "" }
+            NexChip(selected = false, label = "Copy") {
+                if (script.isNotBlank()) copyText(ctx, "script", script)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
         NexField(
             value = script, onValueChange = { script = it },
             label = "Script",
             singleLine = false, minLines = 6,
+            monospace = true,
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(8.dp))
@@ -1405,15 +1589,22 @@ fun ScriptConsole(actions: Actions, prefs: Prefs) {
                 })
         }
         if (Session.scriptOutput.isNotEmpty()) {
-            Text(
-                Session.scriptOutput.trimEnd(),
-                style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace),
-                color = COUITheme.colorScheme.labelPrimary,
+            androidx.compose.foundation.text.selection.SelectionContainer(
                 modifier = Modifier.fillMaxWidth().padding(top = 10.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(14.dp))
                     .background(COUITheme.colorScheme.container12)
-                    .padding(12.dp),
-            )
+                    .border(1.dp, COUITheme.colorScheme.labelSecondary.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                    .padding(12.dp)
+            ) {
+                Text(
+                    Session.scriptOutput.trimEnd(),
+                    style = COUITheme.textStyles.bodyXS.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Normal,
+                    ),
+                    color = COUITheme.colorScheme.labelPrimary,
+                )
+            }
         }
     }
 }
@@ -1478,18 +1669,47 @@ fun NexField(
     modifier: Modifier = Modifier,
     singleLine: Boolean = true,
     minLines: Int = 1,
+    monospace: Boolean = false,
     keyboardType: KeyboardType = KeyboardType.Text,
 ) {
-    TextField(
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    val borderColor = if (focused) COUITheme.colorScheme.primary.copy(alpha = 0.75f)
+        else COUITheme.colorScheme.labelSecondary.copy(alpha = 0.30f)
+    val textStyle = (if (monospace) COUITheme.textStyles.bodyS else COUITheme.textStyles.bodyM).copy(
+        color = COUITheme.colorScheme.labelPrimary,
+        fontWeight = androidx.compose.ui.text.font.FontWeight.Normal,
+        fontFamily = if (monospace) FontFamily.Monospace else null,
+    )
+    androidx.compose.foundation.text.BasicTextField(
         value = value,
         onValueChange = onValueChange,
-        label = label,
         singleLine = singleLine,
         minLines = minLines,
-        backgroundMode = TextFieldMode.Rectangle,
-        minHeight = if (singleLine) 46.dp else 0.dp,
+        textStyle = textStyle,
+        cursorBrush = androidx.compose.ui.graphics.SolidColor(COUITheme.colorScheme.primary),
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        modifier = modifier,
+        modifier = modifier
+            .then(if (singleLine) Modifier.heightIn(min = 44.dp) else Modifier)
+            .clip(shape)
+            .background(COUITheme.colorScheme.container12)
+            .border(if (focused) 1.5.dp else 1.dp, borderColor, shape)
+            .onFocusChanged { focused = it.isFocused }
+            .padding(horizontal = 12.dp, vertical = if (singleLine) 10.dp else 10.dp),
+        decorationBox = { innerTextField ->
+            Box(
+                contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        label,
+                        style = textStyle.copy(color = COUITheme.colorScheme.labelSecondary),
+                        maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+                    )
+                }
+                innerTextField()
+            }
+        },
     )
 }
 
